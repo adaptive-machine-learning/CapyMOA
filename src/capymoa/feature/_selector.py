@@ -181,7 +181,8 @@ class TopKFeatureSelector(Transformer):
             raise RuntimeError(
                 "TopKFeatureSelector has not selected its features yet: call "
                 f"train() on {self.warmup} instances first "
-                f"({self.instances_seen} so far)."
+                f"({self.instances_seen} so far). A pipeline cannot do this "
+                "warm-up, because it transforms an instance before it trains."
             )
         x = np.asarray(instance.x)[self._selected]
         if isinstance(instance, LabeledInstance):
@@ -192,14 +193,25 @@ class TopKFeatureSelector(Transformer):
         """Return the schema of the selected features, or ``None`` before then."""
         return self._output_schema
 
+    def is_output_schema_known(self) -> bool:
+        """Return whether the features are selected, so the output is known."""
+        return self.is_selected
+
     def get_input_schema(self) -> Schema:
         """Return the schema of instances entering the selector."""
         return self.schema
 
     def restart(self) -> None:
-        """Forget the selection and start a new warm-up.
+        """Forget the selection, so that it can be made again.
 
-        The scorer keeps what it has learnt, so a new warm-up continues from it.
+        Warm the selector up again by calling :meth:`train` directly. Until
+        then :meth:`transform_instance` raises, so a pipeline that holds the
+        selector raises on every instance. The scorer keeps what it has
+        learnt, so the new warm-up continues from it.
+
+        The new selection may keep different features. Build a new learner
+        from :meth:`get_schema` afterwards: a learner built for the old
+        selection would receive different features in the same positions.
         """
         self._selected = None
         self._output_schema = None

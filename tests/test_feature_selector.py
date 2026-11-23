@@ -229,3 +229,38 @@ def test_transformer_train_does_nothing_by_default():
             pass
 
     assert PassThrough().train(_instance()) is None
+
+
+def test_output_schema_is_known_only_once_selected():
+    selector = _selector([0.1, 0.2, 0.0, 0.7], k=2)
+    assert not selector.is_output_schema_known()
+    _warm_up(selector)
+    assert selector.is_output_schema_known()
+    selector.restart()
+    assert not selector.is_output_schema_known()
+
+
+def test_pipeline_diagram_marks_the_output_unknown_before_the_warmup():
+    selector = _selector([0.1, 0.2, 0.0, 0.7], k=2)
+    pipeline = ClassifierPipeline().add_transformer(selector)
+    assert "4 &rarr; ? attributes" in pipeline._repr_html_()
+    _warm_up(selector)
+    assert "4 &rarr; 2 attributes" in pipeline._repr_html_()
+
+
+def test_restart_in_a_pipeline_raises_until_warmed_up_again():
+    stream = ElectricityTiny()
+    selector = _selector_for(stream)
+    pipeline = (
+        ClassifierPipeline()
+        .add_transformer(selector)
+        .add_classifier(HoeffdingTree(selector.get_schema()))
+    )
+    pipeline.train(stream.next_instance())
+    selector.restart()
+    # The pipeline transforms before it trains, so it cannot warm up the selector.
+    with pytest.raises(RuntimeError, match="A pipeline cannot do this warm-up"):
+        pipeline.train(stream.next_instance())
+    assert selector.instances_seen == 0
+    selector.train(stream.next_instance())
+    assert selector.is_selected
