@@ -10,6 +10,7 @@ from ._clustream import Clustream
 from ._clustream_with_kmeans import Clustream_with_kmeans
 from ._clustree import ClusTree
 from ._denstream_with_dbscan import Denstream_with_dbscan
+from ._gng import GNG
 
 # from ._dstream import Dstream
 
@@ -18,6 +19,7 @@ __all__ = [
     "Clustream",
     "Clustream_with_kmeans",
     "Denstream_with_dbscan",
+    "GNG",
     # "Dstream"
     "evaluate",
     # Not imported here, so importing the domain does not load matplotlib.
