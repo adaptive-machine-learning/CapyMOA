@@ -15,11 +15,11 @@ from ._gng import GNG
 # from ._dstream import Dstream
 
 __all__ = [
+    "GNG",
     "ClusTree",
     "Clustream",
     "Clustream_with_kmeans",
     "Denstream_with_dbscan",
-    "GNG",
     # "Dstream"
     "evaluate",
     # Not imported here, so importing the domain does not load matplotlib.

@@ -25,7 +25,7 @@ def _safe_inv(matrix: np.ndarray) -> np.ndarray:
     """Invert a square matrix with a pure-NumPy Gauss-Jordan fallback."""
     try:
         return np.linalg.inv(matrix)
-    except Exception:
+    except (np.linalg.LinAlgError, ValueError):
         n = len(matrix)
         aug = np.hstack([matrix.astype(np.float64).copy(), np.eye(n, dtype=np.float64)])
         for i in range(n):

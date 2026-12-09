@@ -902,7 +902,7 @@ class GroCH(Classifier):
                     if isinstance(raw_inst, LabeledInstance):
                         target_val = float(raw_inst.y_index)
                     else:
-                        target_val = float(int(round(raw_inst.y_value)))
+                        target_val = float(round(raw_inst.y_value))
                     vec = np.append(vec, target_val)
                 rows.append(vec)
 
@@ -946,7 +946,7 @@ class GroCH(Classifier):
                     inst = LabeledInstance.from_array(
                         self.schema,
                         np.asarray(raw_inst.x, dtype=np.float64),
-                        int(round(raw_inst.y_value)),
+                        round(raw_inst.y_value),
                     )
                 dist.learn_vector(np.asarray(inst.x, dtype=np.float64), inst.y_index)
                 learner.train(inst)
@@ -1447,9 +1447,10 @@ class GroCH(Classifier):
         self._evaluate_warning_window(instance)
 
         # 2. Optional pre-drift training of active classifier
-        if not self.train_after_drift_evaluation:
-            if self._train_active_on_warn or not is_on_warning:
-                self.c.train(instance)
+        if not self.train_after_drift_evaluation and (
+            self._train_active_on_warn or not is_on_warning
+        ):
+            self.c.train(instance)
 
         y_pred = int(self.c.predict(instance))
         drift_input = int(int(instance.y_index) != y_pred)
