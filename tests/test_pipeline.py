@@ -8,6 +8,7 @@ without checking output. See adaptive-machine-learning/backlog#87 and #154.
 import re
 from html.parser import HTMLParser
 
+import numpy as np
 import pytest
 from jpype import JException
 from moa.streams.filters import (
@@ -23,8 +24,9 @@ from moa.streams.filters import (
 )
 
 from capymoa.anomaly import HalfSpaceTrees
-from capymoa.classifier import OnlineBagging, evaluate_classifier
+from capymoa.classifier import HoeffdingTree, OnlineBagging, evaluate_classifier
 from capymoa.classifier.evaluate import ClassificationEvaluator
+from capymoa.core import Instance, LabeledInstance, RegressionInstance
 from capymoa.datasets import CovtypeTiny, ElectricityTiny, FriedTiny
 from capymoa.drift.detectors import ADWIN
 from capymoa.regressor import AdaptiveRandomForestRegressor
@@ -35,6 +37,7 @@ from capymoa.stream.preprocessing import (
     DriftDetectorPipelineElement,
     MOATransformer,
     RegressorPipeline,
+    Transformer,
     TransformerPipelineElement,
 )
 
@@ -370,6 +373,295 @@ def test_transformer_pipeline_matches_equivalent_manual_loop():
     results = evaluate_classifier(stream_b, pipeline, optimise=False)
 
     assert results["cumulative"]["accuracy"] == pytest.approx(expected)
+
+
+# ------------------------------------------------------------------ predict_proba
+
+
+class _CountingMonitor:
+    """A drift detector input function that counts its calls."""
+
+    def __init__(self):
+        self.calls = 0
+
+    def __call__(self, instance, prediction):
+        self.calls += 1
+        return 0.0
+
+
+def test_predict_proba_matches_the_classifier_on_transformed_instances():
+    """The pipeline gives what its classifier gives on the transformed instance."""
+    stream_a = ElectricityTiny()
+    transformer_a = _normaliser(stream_a.get_schema())
+    learner_a = HoeffdingTree(transformer_a.get_schema())
+    expected = []
+    for _ in range(300):
+        transformed = transformer_a.transform_instance(stream_a.next_instance())
+        expected.append(learner_a.predict_proba(transformed))
+        learner_a.train(transformed)
+
+    stream_b = ElectricityTiny()
+    transformer_b = _normaliser(stream_b.get_schema())
+    pipeline = (
+        ClassifierPipeline()
+        .add_transformer(transformer_b)
+        .add_classifier(HoeffdingTree(transformer_b.get_schema()))
+    )
+    for want in expected:
+        instance = stream_b.next_instance()
+        np.testing.assert_array_equal(pipeline.predict_proba(instance), want)
+        pipeline.train(instance)
+
+
+def test_predict_proba_agrees_with_predict(elec):
+    pipeline = (
+        ClassifierPipeline()
+        .add_transformer(_normaliser(elec.get_schema()))
+        .add_classifier(HoeffdingTree(elec.get_schema()))
+    )
+    for _ in range(300):
+        instance = elec.next_instance()
+        assert pipeline.predict(instance) == int(
+            np.argmax(pipeline.predict_proba(instance))
+        )
+        pipeline.train(instance)
+
+
+def test_predict_and_predict_proba_update_drift_detectors_once(elec):
+    monitor = _CountingMonitor()
+    pipeline = (
+        ClassifierPipeline()
+        .add_classifier(HoeffdingTree(elec.get_schema()))
+        .add_drift_detector(ADWIN(), monitor)
+    )
+    instance = elec.next_instance()
+    pipeline.predict_proba(instance)
+    pipeline.predict(instance)
+    pipeline.predict(instance)
+    assert monitor.calls == 1
+    pipeline.train(instance)
+    assert monitor.calls == 1
+    pipeline.predict(elec.next_instance())
+    assert monitor.calls == 2
+
+
+def test_predict_proba_through_a_nested_preprocessing_pipeline(elec):
+    monitor = _CountingMonitor()
+    preprocessing = (
+        BasePipeline()
+        .add_transformer(_normaliser(elec.get_schema()))
+        .add_drift_detector(ADWIN(), monitor)
+    )
+    nested = (
+        ClassifierPipeline()
+        .add_pipeline_element(preprocessing)
+        .add_classifier(HoeffdingTree(elec.get_schema()))
+    )
+    flat = (
+        ClassifierPipeline()
+        .add_transformer(_normaliser(elec.get_schema()))
+        .add_classifier(HoeffdingTree(elec.get_schema()))
+    )
+    for _ in range(300):
+        instance = elec.next_instance()
+        np.testing.assert_array_equal(
+            nested.predict_proba(instance), flat.predict_proba(instance)
+        )
+        nested.train(instance)
+        flat.train(instance)
+    assert monitor.calls == 300
+
+
+def test_predict_proba_without_a_classifier_raises(elec):
+    pipeline = ClassifierPipeline().add_transformer(_normaliser(elec.get_schema()))
+    with pytest.raises(ValueError, match="no classifier"):
+        pipeline.predict_proba(elec.next_instance())
+
+
+# ------------------------------------------------------------ once per instance
+
+
+def _label(instance):
+    if isinstance(instance, LabeledInstance):
+        return instance.y_index
+    if isinstance(instance, RegressionInstance):
+        return instance.y_value
+    return None
+
+
+class _RecordingTransformer(Transformer):
+    """A transformer that returns its input and records what it is asked to do."""
+
+    def __init__(self, schema):
+        self.schema = schema
+        self.transformed = []
+        self.trained = []
+
+    def transform_instance(self, instance):
+        self.transformed.append(tuple(instance.x))
+        return instance
+
+    def train(self, instance):
+        self.trained.append((tuple(instance.x), _label(instance)))
+
+    def get_schema(self):
+        return self.schema
+
+    def restart(self):
+        pass
+
+
+def test_test_then_train_transforms_each_instance_once(elec):
+    recorder = _RecordingTransformer(elec.get_schema())
+    pipeline = (
+        ClassifierPipeline()
+        .add_transformer(recorder)
+        .add_classifier(HoeffdingTree(elec.get_schema()))
+    )
+    for _ in range(50):
+        instance = elec.next_instance()
+        pipeline.predict(instance)
+        pipeline.predict_proba(instance)
+        pipeline.predict(instance)
+        pipeline.train(instance)
+    assert len(recorder.transformed) == 50
+    assert len(recorder.trained) == 50
+
+
+def test_training_without_predicting_transforms_once(elec):
+    recorder = _RecordingTransformer(elec.get_schema())
+    pipeline = (
+        ClassifierPipeline()
+        .add_transformer(recorder)
+        .add_classifier(HoeffdingTree(elec.get_schema()))
+    )
+    for _ in range(50):
+        pipeline.train(elec.next_instance())
+    assert len(recorder.transformed) == 50
+    assert len(recorder.trained) == 50
+
+
+def test_a_label_on_a_new_object_reuses_the_work_done_to_predict(elec):
+    """The label arrives later, on a different object with the same features."""
+    schema = elec.get_schema()
+    first = _RecordingTransformer(schema)
+    second = _RecordingTransformer(schema)
+    pipeline = (
+        ClassifierPipeline()
+        .add_transformer(first)
+        .add_transformer(second)
+        .add_classifier(HoeffdingTree(schema))
+    )
+    instance = elec.next_instance()
+    pipeline.predict(Instance.from_array(schema, instance.x))
+    pipeline.train(LabeledInstance.from_array(schema, instance.x, instance.y_index))
+
+    x = tuple(instance.x)
+    assert first.transformed == [x]
+    assert second.transformed == [x]
+    # The second transformer got the stored, unlabeled instance, labeled now.
+    assert first.trained == [(x, instance.y_index)]
+    assert second.trained == [(x, instance.y_index)]
+
+
+def test_delayed_labels_match_a_manual_loop():
+    """Predict for a batch, then train on it, with the labels on new objects.
+
+    The filter must transform each instance once, when the pipeline predicts,
+    and the learner must train on that transformed instance.
+    """
+    batch_size = 10
+    stream_a = ElectricityTiny()
+    transformer_a = _normaliser(stream_a.get_schema())
+    learner_a = HoeffdingTree(transformer_a.get_schema())
+    expected = []
+    while stream_a.has_more_instances():
+        batch = [stream_a.next_instance() for _ in range(batch_size)]
+        transformed = [transformer_a.transform_instance(inst) for inst in batch]
+        expected.extend(learner_a.predict(inst) for inst in transformed)
+        for inst in transformed:
+            learner_a.train(inst)
+
+    stream_b = ElectricityTiny()
+    schema = stream_b.get_schema()
+    transformer_b = _normaliser(schema)
+    pipeline = (
+        ClassifierPipeline()
+        .add_transformer(transformer_b)
+        .add_classifier(HoeffdingTree(transformer_b.get_schema()))
+    )
+    predicted = []
+    while stream_b.has_more_instances():
+        batch = [stream_b.next_instance() for _ in range(batch_size)]
+        predicted.extend(
+            pipeline.predict(Instance.from_array(schema, inst.x)) for inst in batch
+        )
+        for inst in batch:
+            pipeline.train(LabeledInstance.from_array(schema, inst.x, inst.y_index))
+
+    assert predicted == expected
+
+
+def test_a_regressor_pipeline_reuses_the_work_done_to_predict():
+    stream = FriedTiny()
+    schema = stream.get_schema()
+    first = _RecordingTransformer(schema)
+    second = _RecordingTransformer(schema)
+    pipeline = (
+        RegressorPipeline()
+        .add_transformer(first)
+        .add_transformer(second)
+        .add_regressor(AdaptiveRandomForestRegressor(schema))
+    )
+    instance = stream.next_instance()
+    pipeline.predict(Instance.from_array(schema, instance.x))
+    pipeline.train(RegressionInstance.from_array(schema, instance.x, instance.y_value))
+
+    x = tuple(instance.x)
+    assert second.transformed == [x]
+    assert second.trained == [(x, instance.y_value)]
+
+
+def test_a_nested_pipeline_transforms_each_instance_once(elec):
+    recorder = _RecordingTransformer(elec.get_schema())
+    pipeline = (
+        ClassifierPipeline()
+        .add_pipeline_element(BasePipeline().add_transformer(recorder))
+        .add_classifier(HoeffdingTree(elec.get_schema()))
+    )
+    for _ in range(20):
+        instance = elec.next_instance()
+        pipeline.predict(instance)
+        pipeline.train(instance)
+    assert len(recorder.transformed) == 20
+    assert len(recorder.trained) == 20
+
+
+def test_the_oldest_waiting_instance_is_forgotten_beyond_max_pending(elec):
+    recorder = _RecordingTransformer(elec.get_schema())
+    pipeline = ClassifierPipeline(max_pending=2).add_transformer(recorder)
+    a, b, c = (elec.next_instance() for _ in range(3))
+    for instance in (a, b, c):
+        pipeline.predict(instance)
+    for instance in (a, b, c):
+        pipeline.train(instance)
+    # a was forgotten when c arrived, so it is processed again as new.
+    assert recorder.transformed == [tuple(i.x) for i in (a, b, c, a)]
+
+
+def test_adding_an_element_forgets_waiting_instances(elec):
+    recorder = _RecordingTransformer(elec.get_schema())
+    pipeline = ClassifierPipeline().add_transformer(recorder)
+    instance = elec.next_instance()
+    pipeline.predict(instance)
+    pipeline.add_classifier(HoeffdingTree(elec.get_schema()))
+    pipeline.train(instance)
+    assert len(recorder.transformed) == 2
+
+
+def test_max_pending_must_not_be_negative():
+    with pytest.raises(ValueError, match="max_pending"):
+        ClassifierPipeline(max_pending=-1)
 
 
 # ============================================================================

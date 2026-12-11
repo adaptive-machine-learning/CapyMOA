@@ -41,9 +41,11 @@ class Transformer(ABC):
 
         A pipeline calls this when it trains, for example in
         :meth:`~capymoa.stream.preprocessing.ClassifierPipeline.train`, after
-        :meth:`transform_instance` has transformed the same instance. It is
-        never called when the pipeline predicts, so a transformer that learns from
-        labels (a supervised feature selector, for example) does it here.
+        :meth:`transform_instance` has transformed the same instance. That may
+        have happened earlier, when the pipeline predicted for it. This method
+        is never called when the pipeline predicts, so a transformer that
+        learns from labels (a supervised feature selector, for example) does
+        it here.
 
         Does nothing by default. Transformers that update their state while
         transforming, as MOA filters do, need not override it.
@@ -95,8 +97,6 @@ class MOATransformer(Transformer):
         self.schema = schema
         self.CLI = CLI
         self.moa_filter = moa_filter
-        self._last_instance = None
-        self._last_transformed_instance = None
 
         if self.CLI is not None:
             if self.moa_filter is not None:
@@ -176,12 +176,11 @@ class MOATransformer(Transformer):
         return f"Transformer({moa_filter_str})"
 
     def transform_instance(self, instance) -> Instance:
-        # MOA filters are not stateless.
-        # This hack avoids transforming an instance twice.
-        if self._last_instance == instance:
-            return self._last_transformed_instance
-        self._last_instance = instance
+        """Transform an instance with the MOA filter.
 
+        MOA filters learn as they transform, so each call updates the filter.
+        Transform each instance once. A pipeline does this for you.
+        """
         self.filtered_stream.moa_stream.addToQueue(instance.java_instance.instance)
         new_instance = self.filtered_stream.next_instance()
 
@@ -197,7 +196,6 @@ class MOATransformer(Transformer):
             if self._output_schema is not None:
                 self.filtered_stream.schema = self._output_schema
 
-        self._last_transformed_instance = new_instance
         return new_instance
 
     def get_schema(self) -> Schema:
