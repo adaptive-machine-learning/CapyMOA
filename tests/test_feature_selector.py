@@ -212,9 +212,13 @@ def test_pipeline_trains_transformers_only_on_the_train_path():
     instance = stream.next_instance()
     pipeline.predict(instance)
     assert recorder.calls == ["transform"]
+    # The pipeline reuses the transform it did to predict.
     pipeline.train(instance)
-    # Transform first, so the output for an instance never uses its own label.
-    assert recorder.calls == ["transform", "transform", "train"]
+    assert recorder.calls == ["transform", "train"]
+    # Without a prediction, it transforms first, so the output for an instance
+    # never uses its own label.
+    pipeline.train(stream.next_instance())
+    assert recorder.calls == ["transform", "train", "transform", "train"]
 
 
 def test_transformer_train_does_nothing_by_default():
