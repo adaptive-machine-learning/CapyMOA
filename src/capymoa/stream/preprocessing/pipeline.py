@@ -1,8 +1,9 @@
 from __future__ import annotations
 
 from abc import abstractmethod
-from collections.abc import Callable
-from typing import Any, Protocol
+from collections import OrderedDict
+from collections.abc import Callable, Iterator
+from typing import Any, NamedTuple, Protocol
 
 from capymoa.base import Classifier, Regressor
 from capymoa.base._seed import resolve_seed
@@ -172,6 +173,13 @@ class TransformerPipelineElement(PipelineElement):
         self.transformer.train(instance)
         return transformed
 
+    def _train_transformed(self, instance: Instance) -> None:
+        """Train the transformer on an instance it has already transformed.
+
+        A pipeline calls this when it transformed the instance to predict.
+        """
+        self.transformer.train(instance)
+
     def pass_forward_predict(
         self, instance: Instance, prediction: Any = None
     ) -> tuple[Instance, Any]:
@@ -251,9 +259,89 @@ class DriftDetectorPipelineElement(PipelineElement):
         return f"PE({self.drift_detector!s})"
 
 
+class _Step(NamedTuple):
+    """What one element did with an instance when the pipeline predicted."""
+
+    element: PipelineElement
+    #: The instance leaving the element.
+    instance: Instance
+    #: The prediction leaving the element.
+    prediction: Any
+
+
+class _Entry(NamedTuple):
+    """The work a pipeline did to predict for one instance."""
+
+    #: The instance the pipeline predicted for.
+    instance: Instance
+    prediction: Any
+    steps: list[_Step]
+
+
+def _key(instance: Instance) -> bytes:
+    """Return the key that recognises an instance by its feature values."""
+    return instance.x.tobytes()
+
+
+def _with_label(instance: Instance, labeled: Instance) -> Instance:
+    """Return ``instance`` with the label or target value of ``labeled``.
+
+    An instance stored when the pipeline predicted may have no label, because
+    the label arrives later. It is rebuilt only if its label differs.
+    """
+    if isinstance(labeled, LabeledInstance):
+        if (
+            isinstance(instance, LabeledInstance)
+            and instance.y_index == labeled.y_index
+        ):
+            return instance
+        return LabeledInstance.from_array(instance.schema, instance.x, labeled.y_index)
+    if isinstance(labeled, RegressionInstance):
+        if (
+            isinstance(instance, RegressionInstance)
+            and instance.y_value == labeled.y_value
+        ):
+            return instance
+        return RegressionInstance.from_array(
+            instance.schema, instance.x, labeled.y_value
+        )
+    return instance
+
+
+def _with_labels(steps: list[_Step], labeled: Instance) -> list[_Step]:
+    """Give every stored instance the label of ``labeled``, rebuilding each once."""
+    relabeled: dict[int, Instance] = {}
+    result = []
+    for step in steps:
+        key = id(step.instance)
+        if key not in relabeled:
+            relabeled[key] = _with_label(step.instance, labeled)
+        result.append(step._replace(instance=relabeled[key]))
+    return result
+
+
 class BasePipeline(PipelineElement):
     """
     The base class for other types of pipelines. Supports transformers and drift detectors.
+
+    **Each instance is processed once.** A :class:`ClassifierPipeline` or
+    :class:`RegressorPipeline` remembers the work it did to predict for an
+    instance, until it trains on that instance. Training then reuses that
+    work. Each transformer transforms the instance once, and each drift
+    detector sees it once, however many times the pipeline predicts for it.
+    The learners train on the instances they predicted for.
+
+    The pipeline recognises an instance by its feature values, so the label
+    may arrive later, on a different object. Two instances with the same
+    feature values that are waiting for their labels at the same time share
+    the first one's prediction.
+
+    At most ``max_pending`` instances are remembered. If more are waiting, the
+    oldest is forgotten, and when it trains it is processed again as a new
+    instance.
+
+    Only the pipeline whose ``predict`` or ``train`` you call remembers
+    instances. A pipeline nested inside it does not.
     """
 
     def __init__(
@@ -262,6 +350,7 @@ class BasePipeline(PipelineElement):
         schema: Schema | None = None,
         random_seed: int | None = None,
         validate_schema: bool = True,
+        max_pending: int = 10_000,
     ):
         """Initialize the pipeline with its elements and input schema.
 
@@ -274,10 +363,16 @@ class BasePipeline(PipelineElement):
         :param validate_schema: If ``True``, raise :class:`ValueError` when an
             added element expects a schema incompatible with the current output
             schema.
+        :param max_pending: The most instances the pipeline remembers between
+            predicting for them and training on them.
         """
+        if max_pending < 0:
+            raise ValueError(f"max_pending must be 0 or more, got {max_pending}.")
         self._input_schema = schema
         self._random_seed = resolve_seed(random_seed)
         self.validate_schema = validate_schema
+        self.max_pending = max_pending
+        self._pending: OrderedDict[bytes, _Entry] = OrderedDict()
         # Added one at a time so that elements passed here are checked against
         # each other exactly as elements appended later are.
         self.elements: list[PipelineElement] = []
@@ -384,6 +479,8 @@ class BasePipeline(PipelineElement):
         """
         self._check_schema_compatibility(element)
         self.elements.append(element)
+        # Work remembered for waiting instances no longer matches the elements.
+        self._pending.clear()
         return self
 
     def add_transformer(self, transformer: Transformer):
@@ -465,18 +562,72 @@ class BasePipeline(PipelineElement):
             inst, pred = element.pass_forward_predict(inst, pred)
         return inst, pred
 
-    def _transform(self, instance: Instance) -> Instance:
-        """Pass an instance through the transformers only.
+    def _predict_steps(
+        self, instance: Instance, prediction: Any, steps: list[_Step]
+    ) -> tuple[Instance, Any]:
+        """Predict as :meth:`pass_forward_predict` does, recording each step.
 
-        Learners and drift detectors are skipped, so they are not updated.
+        A nested pipeline records its steps in the same list.
+        """
+        # The elements are matched by method, not isinstance: they derive from
+        # a Protocol, which makes isinstance slow on Python 3.11.
+        inst = instance
+        pred = prediction
+        for element in self.elements:
+            nested = getattr(element, "_predict_steps", None)
+            if nested is not None:
+                inst, pred = nested(inst, pred, steps)
+            else:
+                inst, pred = element.pass_forward_predict(inst, pred)
+                steps.append(_Step(element, inst, pred))
+        return inst, pred
+
+    def _train_steps(self, instance: Instance, steps: Iterator[_Step]) -> Instance:
+        """Train as :meth:`pass_forward` does, reusing the recorded steps.
+
+        A transformer with a recorded step is trained but does not transform
+        again. Other elements get :meth:`pass_forward` as before, and the
+        recorded instance moves on to the next element. Once ``steps`` runs
+        out, the rest is processed as new.
         """
         inst = instance
         for element in self.elements:
-            if isinstance(element, TransformerPipelineElement):
-                inst = element.transformer.transform_instance(inst)
-            elif isinstance(element, BasePipeline):
-                inst = element._transform(inst)
+            nested = getattr(element, "_train_steps", None)
+            if nested is not None:
+                inst = nested(inst, steps)
+                continue
+            step = next(steps, None)
+            if step is None:
+                inst = element.pass_forward(inst)
+                continue
+            getattr(element, "_train_transformed", element.pass_forward)(inst)
+            inst = step.instance
         return inst
+
+    def _entry(self, instance: Instance) -> _Entry:
+        """Return the work done to predict for an instance, doing it if needed."""
+        key = _key(instance)
+        entry = self._pending.get(key)
+        if entry is None:
+            steps: list[_Step] = []
+            _inst, pred = self._predict_steps(instance, None, steps)
+            entry = _Entry(instance, pred, steps)
+            self._pending[key] = entry
+            while len(self._pending) > self.max_pending:
+                self._pending.popitem(last=False)
+        return entry
+
+    def _train(self, instance: Instance) -> None:
+        """Train on an instance, reusing the work done to predict for it."""
+        entry = self._pending.pop(_key(instance), None)
+        if entry is None:
+            steps = []
+        elif entry.instance is instance:
+            # Test-then-train: the stored instances already carry this label.
+            steps = entry.steps
+        else:
+            steps = _with_labels(entry.steps, instance)
+        self._train_steps(instance, iter(steps))
 
     def __str__(self):
         return " | ".join(str(element) for element in self.elements)
@@ -514,10 +665,14 @@ class ClassifierPipeline(BasePipeline, Classifier):
     def train(self, instance: LabeledInstance):
         """Train the pipeline on a labeled instance.
 
+        If the pipeline predicted for this instance, the learners train on
+        the instances they predicted for, and transformers do not transform it
+        again. See :class:`BasePipeline`.
+
         :param instance: Labeled instance to train on.
         :returns: This pipeline.
         """
-        self.pass_forward(instance)
+        self._train(instance)
         return self
 
     def predict(self, instance: Instance) -> LabelIndex | None:
@@ -526,37 +681,26 @@ class ClassifierPipeline(BasePipeline, Classifier):
         :param instance: Instance to classify.
         :returns: Predicted label, or ``None`` if the pipeline has no learner.
         """
-        _inst, pred = self.pass_forward_predict(instance)
-        return pred
+        return self._entry(instance).prediction
 
     def predict_proba(self, instance: Instance) -> LabelProbabilities:
         """Return the class probabilities for an instance.
 
-        The instance passes through the transformers, as in :meth:`predict`,
-        and the last classifier in the pipeline gives the probabilities.
+        The instance passes through the pipeline as in :meth:`predict`, and
+        the last classifier in the pipeline gives the probabilities.
 
-        Drift detectors are not updated. Only :meth:`predict` updates them, so
-        calling both for the same instance updates each detector once.
+        Calling both :meth:`predict` and this method for the same instance
+        processes it once, so each transformer and drift detector sees it once.
+        See :class:`BasePipeline`.
 
         :param instance: Instance to classify.
         :returns: One probability per class.
         :raises ValueError: If the pipeline has no classifier.
         """
-        inst = instance
-        proba = None
-        for element in self.elements:
-            if isinstance(element, ClassifierPipelineElement):
-                proba = element.predict_proba(inst)
-            elif isinstance(element, ClassifierPipeline):
-                proba = element.predict_proba(inst)
-                inst = element._transform(inst)
-            elif isinstance(element, BasePipeline):
-                inst = element._transform(inst)
-            elif isinstance(element, TransformerPipelineElement):
-                inst = element.transformer.transform_instance(inst)
-        if proba is None:
-            raise ValueError("This pipeline has no classifier to predict with.")
-        return proba
+        for step in reversed(self._entry(instance).steps):
+            if isinstance(step.element, ClassifierPipelineElement):
+                return step.element.predict_proba(step.instance)
+        raise ValueError("This pipeline has no classifier to predict with.")
 
 
 class RegressorPipeline(BasePipeline, Regressor):
@@ -576,10 +720,14 @@ class RegressorPipeline(BasePipeline, Regressor):
     def train(self, instance: RegressionInstance):
         """Train the pipeline on a regression instance.
 
+        If the pipeline predicted for this instance, the learners train on
+        the instances they predicted for, and transformers do not transform it
+        again. See :class:`BasePipeline`.
+
         :param instance: Regression instance to train on.
         :returns: This pipeline.
         """
-        self.pass_forward(instance)
+        self._train(instance)
         return self
 
     def predict(self, instance: Instance) -> TargetValue:
@@ -588,5 +736,4 @@ class RegressorPipeline(BasePipeline, Regressor):
         :param instance: Instance to use for prediction.
         :returns: Predicted target value.
         """
-        instance, pred = self.pass_forward_predict(instance)
-        return pred
+        return self._entry(instance).prediction
