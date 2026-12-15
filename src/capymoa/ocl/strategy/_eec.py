@@ -158,9 +158,17 @@ class EEC(TorchMixin[_EECModule], BatchClassifier, Handler):
     active task cache are outside this budget and are reported separately by
     :meth:`memory_breakdown_bytes`. Autoencoder storage grows with task count.
 
-    Equation 5 uses a reconstruction depth of one for each frozen per-task
-    autoencoder, rather than elapsed task count. If original task accuracy is
-    zero, its relative degradation is undefined; replay receives weight one.
+    Equation 5 weights replay by ``exp(-gamma * alpha)``, where ``gamma`` is
+    the relative drop in accuracy on replayed images. The paper uses ``alpha``
+    to count how often an autoencoder trains on replayed images. In this
+    implementation, each task's frozen decoder generates images directly from
+    stored or sampled codes. Later tasks never re-encode those images. We set
+    ``alpha = 1`` to apply the measured drop once, regardless of task age.
+    The authors' `experiment script
+    <https://github.com/aliayub7/EEC/blob/9cd04296bb07520010d21aaec9b48e14256dbad8/multiple_auto_decay.py#L197-L199>`_
+    sets ``alpha = 0`` to disable decay. If the original task accuracy is zero,
+    the relative drop is undefined and EEC assigns a replay weight of one.
+
     A finite rejection-sampling limit raises an error if too few valid
     pseudo-images can be generated, instead of accepting incorrect labels.
 
@@ -443,8 +451,7 @@ class EEC(TorchMixin[_EECModule], BatchClassifier, Handler):
                     if original_accuracy > 0
                     else 0.0
                 )
-                # Separate frozen autoencoders reconstruct each task once; this
-                # exponent is reconstruction depth, never elapsed task count.
+                # Equation 5 with alpha = 1. Each image passes through one decoder.
                 sets.append((x, y, exp(-degradation)))
         return sets
 
