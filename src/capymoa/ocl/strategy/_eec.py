@@ -148,7 +148,7 @@ class EEC(TorchMixin[_EECModule], BatchClassifier, Handler):
     ``continual_evaluations=1``. Further training after evaluation within a task
     raises an error. Predictions on training batches precede the offline fit.
     Direct use requires the same events through a
-    :class:`~capymoa.ocl.events.Dispatcher`.
+    :class:`~capymoa.events.Dispatcher`.
 
     ``capacity`` counts latent vectors, not bytes: an episode costs one vector,
     and a centroid plus diagonal covariance costs two. New task episodes remain
