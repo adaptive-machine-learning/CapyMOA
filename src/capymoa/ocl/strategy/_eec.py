@@ -220,6 +220,7 @@ class EEC(TorchMixin[_EECModule], BatchClassifier, Handler):
 
         :param schema: Classification schema whose ``shape`` is ``(C, H, W)``.
         :param model: Classifier returning logits for all schema classes.
+            EEC uses the model's parameter dtype for inputs and autoencoders.
         :param optimiser: Classifier optimiser. Defaults to SGD with learning rate
             0.1, momentum 0.9 and weight decay 0.0005. State and starting learning
             rates are reset each task. The first task uses milestones 60, 120,
@@ -277,6 +278,7 @@ class EEC(TorchMixin[_EECModule], BatchClassifier, Handler):
                 feature_extractor = getattr(model, "features", None)
         if content_weight and not callable(feature_extractor):
             raise ValueError("Provide a classifier feature_extractor for content loss.")
+        self.x_dtype = next(model.parameters(), torch.empty(0)).dtype
         self._module = _EECModule(model).to(device)
         self.optimiser = optimiser or torch.optim.SGD(
             model.parameters(), lr=0.1, momentum=0.9, weight_decay=0.0005
@@ -390,7 +392,9 @@ class EEC(TorchMixin[_EECModule], BatchClassifier, Handler):
             for _ in range(self._filter_attempts):
                 count = min(self.batch_size, 2 * needed)
                 noise = torch.randn(
-                    (count, *concept.mean.shape), generator=self._generator
+                    (count, *concept.mean.shape),
+                    dtype=concept.mean.dtype,
+                    generator=self._generator,
                 )
                 latent = concept.mean + noise * concept.variance.clamp_min(0).sqrt()
                 images = self._decode(concept.task, latent)
@@ -526,7 +530,7 @@ class EEC(TorchMixin[_EECModule], BatchClassifier, Handler):
             raise ValueError(
                 "autoencoder_factory must return a fresh module for each task."
             )
-        return autoencoder.to(self.device)
+        return autoencoder.to(self.device, dtype=self.x_dtype)
 
     def _train_autoencoder(self, task_x: Tensor) -> nn.Module:
         autoencoder = self._new_autoencoder()

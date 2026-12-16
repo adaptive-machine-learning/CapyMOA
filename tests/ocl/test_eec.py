@@ -39,9 +39,9 @@ def schema():
     return schema
 
 
-def learner(schema, **kwargs):
+def learner(schema, *, dtype=torch.float32, **kwargs):
     torch.manual_seed(7)
-    model = nn.Sequential(nn.Linear(64, 8), nn.Tanh(), nn.Linear(8, 2))
+    model = nn.Sequential(nn.Linear(64, 8), nn.Tanh(), nn.Linear(8, 2)).to(dtype)
     defaults = {
         "epochs": 2,
         "subsequent_epochs": 2,
@@ -300,8 +300,11 @@ def test_invalid_configuration(schema, kwargs):
         learner(schema, **kwargs)
 
 
-def test_evaluator_integration_for_two_tasks(schema):
-    strategy = learner(schema)
+@pytest.mark.parametrize("dtype", [torch.float32, torch.float64])
+@pytest.mark.parametrize("factory", [None, TinyAutoencoder])
+def test_evaluator_integration_for_two_tasks(schema, dtype, factory):
+    strategy = learner(schema, dtype=dtype, autoencoder_factory=factory)
+    assert strategy.batch_predict_proba(torch.ones(2, 64)).dtype == dtype
     loaders = [
         DataLoader(
             TensorDataset(
@@ -316,6 +319,8 @@ def test_evaluator_integration_for_two_tasks(schema):
     assert results["accuracy_matrix"].shape == (2, 2)
     assert strategy._active_task is None and not strategy._task_x
     assert strategy.memory_units == 8 and len(strategy.module.autoencoders) == 2
+    assert all(p.dtype == dtype for p in strategy.module.autoencoders.parameters())
+    assert all(c.mean.dtype == dtype for c in strategy._concepts)
 
 
 class Scale(nn.Module):
@@ -334,10 +339,11 @@ class ScaleAutoencoder(nn.Module):
         self.decoder = Scale()
 
 
-def test_compressed_memory_is_replayed_through_its_own_decoder(schema):
+@pytest.mark.parametrize("dtype", [torch.float32, torch.float64])
+def test_compressed_memory_is_replayed_through_its_own_decoder(schema, dtype):
     strategy = EEC(
         schema,
-        SignClassifier(),
+        SignClassifier().to(dtype),
         content_weight=0,
         autoencoder_factory=ScaleAutoencoder,
         capacity=8,
@@ -361,6 +367,7 @@ def test_compressed_memory_is_replayed_through_its_own_decoder(schema):
     assert strategy.memory_units == 8
     assert sum(c.count for c in strategy._concepts) == 12
     assert len(strategy.module.autoencoders) == 3
+    assert all(x.dtype == dtype for x, _, _ in strategy._replay())
 
 
 @pytest.mark.skipif(not torch.cuda.is_available(), reason="CUDA is not available")
