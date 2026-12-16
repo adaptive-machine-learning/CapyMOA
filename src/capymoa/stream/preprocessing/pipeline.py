@@ -89,6 +89,14 @@ class ClassifierPipelineElement(PipelineElement):
         """
         return instance, self.learner.predict(instance)
 
+    def predict_proba(self, instance: Instance) -> LabelProbabilities:
+        """Return the learner's class probabilities for an instance.
+
+        :param instance: Instance to classify.
+        :returns: One probability per class.
+        """
+        return self.learner.predict_proba(instance)
+
     def get_schema(self) -> Schema | None:
         """Return the schema the wrapped classifier expects; learners do not alter it."""
         return getattr(self.learner, "schema", None)
@@ -457,6 +465,25 @@ class BasePipeline(PipelineElement):
             inst, pred = element.pass_forward_predict(inst, pred)
         return inst, pred
 
+    def _predict_proba_steps(
+        self, instance: Instance, proba: LabelProbabilities | None
+    ) -> tuple[Instance, LabelProbabilities | None]:
+        """Pass an instance through once, asking each classifier for probabilities.
+
+        Transformers transform, nested pipelines are entered, and drift
+        detectors are skipped. Returns the instance and the last classifier's
+        probabilities, or ``proba`` if there is no classifier.
+        """
+        inst = instance
+        for element in self.elements:
+            if isinstance(element, TransformerPipelineElement):
+                inst = element.transformer.transform_instance(inst)
+            elif isinstance(element, ClassifierPipelineElement):
+                proba = element.predict_proba(inst)
+            elif isinstance(element, BasePipeline):
+                inst, proba = element._predict_proba_steps(inst, proba)
+        return inst, proba
+
     def __str__(self):
         return " | ".join(str(element) for element in self.elements)
 
@@ -509,8 +536,22 @@ class ClassifierPipeline(BasePipeline, Classifier):
         return pred
 
     def predict_proba(self, instance: Instance) -> LabelProbabilities:
-        # TODO: Discuss how handle this
-        raise NotImplementedError
+        """Return the class probabilities for an instance.
+
+        The instance passes through the transformers, as in :meth:`predict`,
+        and the last classifier in the pipeline gives the probabilities.
+
+        Drift detectors are not updated. Only :meth:`predict` updates them, so
+        calling both for the same instance updates each detector once.
+
+        :param instance: Instance to classify.
+        :returns: One probability per class.
+        :raises ValueError: If the pipeline has no classifier.
+        """
+        _inst, proba = self._predict_proba_steps(instance, None)
+        if proba is None:
+            raise ValueError("This pipeline has no classifier to predict with.")
+        return proba
 
 
 class RegressorPipeline(BasePipeline, Regressor):
