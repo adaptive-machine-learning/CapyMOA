@@ -494,22 +494,25 @@ class _CountingShift(Transformer):
 
 
 class _RecordingClassifier(Classifier):
-    """Always predicts class 0, and records the features it is asked about."""
+    """Predicts the last label it trained on, 0 at first, and records features."""
 
     def __init__(self, schema):
         super().__init__(schema=schema)
         self.seen = []
+        self.trained = []
+        self.label = 0
 
     def train(self, instance):
-        pass
+        self.trained.append(tuple(instance.x))
+        self.label = instance.y_index
 
     def predict(self, instance):
         self.seen.append(tuple(instance.x))
-        return 0
+        return self.label
 
     def predict_proba(self, instance):
         self.seen.append(tuple(instance.x))
-        return np.eye(self.schema.get_num_classes())[0]
+        return np.eye(self.schema.get_num_classes())[self.label]
 
     def __str__(self):
         return "RecordingClassifier"
@@ -793,6 +796,143 @@ def test_adding_an_element_forgets_waiting_instances(elec):
     pipeline.add_classifier(HoeffdingTree(elec.get_schema()))
     pipeline.train(instance)
     assert len(recorder.transformed) == 2
+
+
+class _Shift(Transformer):
+    """Adds a constant to every feature."""
+
+    def __init__(self, schema, amount):
+        self.schema = schema
+        self.amount = amount
+        self.calls = 0
+
+    def transform_instance(self, instance):
+        self.calls += 1
+        return LabeledInstance.from_array(
+            self.schema, instance.x + self.amount, instance.y_index
+        )
+
+    def get_schema(self):
+        return self.schema
+
+    def restart(self):
+        pass
+
+
+def test_a_step_added_to_a_nested_pipeline_while_waiting_is_not_skipped(elec):
+    schema = elec.get_schema()
+    inner = BasePipeline().add_transformer(_Shift(schema, 10))
+    classifier = _RecordingClassifier(schema)
+    pipeline = ClassifierPipeline([inner]).add_classifier(classifier)
+    instance = elec.next_instance()
+    pipeline.predict(instance)
+    added = _Shift(schema, 100)
+    inner.add_transformer(added)
+    pipeline.train(instance)
+    assert added.calls == 1
+    assert classifier.trained == [tuple(instance.x + 110)]
+
+
+def test_a_feature_changing_step_added_while_waiting_is_not_skipped(elec):
+    schema = elec.get_schema()
+    inner = BasePipeline().add_transformer(_Shift(schema, 10))
+    classifier = _RecordingClassifier(schema)
+    pipeline = ClassifierPipeline([inner]).add_classifier(classifier)
+    instance = elec.next_instance()
+    pipeline.predict(instance)
+    inner.add_transformer(_hasher(schema, 3))
+    pipeline.train(instance)
+    # The hashing filter ran, so the classifier trained on 3 features, not 6.
+    assert len(classifier.trained) == 1
+    assert len(classifier.trained[0]) == 3
+
+
+def test_a_step_added_to_the_last_nested_pipeline_while_waiting_runs(elec):
+    schema = elec.get_schema()
+    last = BasePipeline()
+    pipeline = (
+        ClassifierPipeline()
+        .add_classifier(_RecordingClassifier(schema))
+        .add_pipeline_element(last)
+    )
+    instance = elec.next_instance()
+    pipeline.predict(instance)
+    added = _RecordingTransformer(schema)
+    last.add_transformer(added)
+    pipeline.train(instance)
+    assert len(added.transformed) == 1
+    assert len(added.trained) == 1
+
+
+class _AugmentWhenTraining:
+    """A custom element that changes instances only when the pipeline trains."""
+
+    def __init__(self, schema):
+        self.schema = schema
+
+    def pass_forward_predict(self, instance, prediction=None):
+        return instance, prediction
+
+    def pass_forward(self, instance):
+        return LabeledInstance.from_array(
+            self.schema, instance.x + 100, instance.y_index
+        )
+
+    def get_schema(self):
+        return self.schema
+
+    def get_input_schema(self):
+        return self.schema
+
+    def __str__(self):
+        return "AugmentWhenTraining"
+
+
+def test_a_custom_element_keeps_what_it_returns_when_training(elec):
+    schema = elec.get_schema()
+    classifier = _RecordingClassifier(schema)
+    recorder = _RecordingTransformer(schema)
+    pipeline = (
+        ClassifierPipeline()
+        .add_pipeline_element(_AugmentWhenTraining(schema))
+        .add_transformer(recorder)
+        .add_classifier(classifier)
+    )
+    predicted, unpredicted = elec.next_instance(), elec.next_instance()
+    pipeline.predict(predicted)
+    pipeline.train(predicted)
+    pipeline.train(unpredicted)
+    # With or without a prediction first, the classifier gets what the custom
+    # element returned, and the transformer after it sees that too.
+    assert classifier.trained == [
+        tuple(predicted.x + 100),
+        tuple(unpredicted.x + 100),
+    ]
+    assert recorder.trained == [
+        (tuple(predicted.x + 100), predicted.y_index),
+        (tuple(unpredicted.x + 100), unpredicted.y_index),
+    ]
+
+
+def test_predictions_for_a_waiting_instance_follow_the_learner(elec):
+    """predict and predict_proba agree while the learner trains on others."""
+    schema = elec.get_schema()
+    monitor = _CountingMonitor()
+    pipeline = (
+        ClassifierPipeline()
+        .add_classifier(_RecordingClassifier(schema))
+        .add_drift_detector(ADWIN(), monitor)
+    )
+    waiting = elec.next_instance()
+    assert pipeline.predict(waiting) == 0
+    np.testing.assert_array_equal(pipeline.predict_proba(waiting), [1, 0])
+
+    pipeline.train(LabeledInstance.from_array(schema, elec.next_instance().x, 1))
+    assert pipeline.predict(waiting) == 1
+    np.testing.assert_array_equal(pipeline.predict_proba(waiting), [0, 1])
+    # The detector saw the waiting instance once. Training without a
+    # prediction does not update it.
+    assert monitor.calls == 1
 
 
 def test_max_pending_must_not_be_negative():
