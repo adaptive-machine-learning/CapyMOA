@@ -465,18 +465,24 @@ class BasePipeline(PipelineElement):
             inst, pred = element.pass_forward_predict(inst, pred)
         return inst, pred
 
-    def _transform(self, instance: Instance) -> Instance:
-        """Pass an instance through the transformers only.
+    def _predict_proba_steps(
+        self, instance: Instance, proba: LabelProbabilities | None
+    ) -> tuple[Instance, LabelProbabilities | None]:
+        """Pass an instance through once, asking each classifier for probabilities.
 
-        Learners and drift detectors are skipped, so they are not updated.
+        Transformers transform, nested pipelines are entered, and drift
+        detectors are skipped. Returns the instance and the last classifier's
+        probabilities, or ``proba`` if there is no classifier.
         """
         inst = instance
         for element in self.elements:
             if isinstance(element, TransformerPipelineElement):
                 inst = element.transformer.transform_instance(inst)
+            elif isinstance(element, ClassifierPipelineElement):
+                proba = element.predict_proba(inst)
             elif isinstance(element, BasePipeline):
-                inst = element._transform(inst)
-        return inst
+                inst, proba = element._predict_proba_steps(inst, proba)
+        return inst, proba
 
     def __str__(self):
         return " | ".join(str(element) for element in self.elements)
@@ -542,18 +548,7 @@ class ClassifierPipeline(BasePipeline, Classifier):
         :returns: One probability per class.
         :raises ValueError: If the pipeline has no classifier.
         """
-        inst = instance
-        proba = None
-        for element in self.elements:
-            if isinstance(element, ClassifierPipelineElement):
-                proba = element.predict_proba(inst)
-            elif isinstance(element, ClassifierPipeline):
-                proba = element.predict_proba(inst)
-                inst = element._transform(inst)
-            elif isinstance(element, BasePipeline):
-                inst = element._transform(inst)
-            elif isinstance(element, TransformerPipelineElement):
-                inst = element.transformer.transform_instance(inst)
+        _inst, proba = self._predict_proba_steps(instance, None)
         if proba is None:
             raise ValueError("This pipeline has no classifier to predict with.")
         return proba
