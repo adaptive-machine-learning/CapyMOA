@@ -123,7 +123,7 @@ _DATA_DRIFT_DETECTORS = [
     ("D3", {"window_size": 30, "threshold": 0.6, "seed": 0}),
     ("EnergyDistance", {"window_size": 30, "threshold": 0.5}),
     ("Hellinger", {"window_size": 30, "num_bins": 5, "threshold": 0.2}),
-    ("IBDD", {"window_size": 30, "seed": 0}),
+    ("IBDD", {"window_size": 30, "random_seed": 0}),
     ("JensenShannon", {"window_size": 30, "num_bins": 5, "threshold": 0.4}),
     ("KLDivergence", {"window_size": 30, "num_bins": 5, "threshold": 0.3}),
     ("KolmogorovSmirnov", {"window_size": 30}),
@@ -205,7 +205,7 @@ def test_data_drift_warning_zone_is_bool(name, kwargs):
 
 
 def _fitted_ibdd(x_ref, **kwargs):
-    detector = detectors.IBDD(window_size=len(x_ref), seed=0, **kwargs)
+    detector = detectors.IBDD(window_size=len(x_ref), random_seed=0, **kwargs)
     detector.fit(x_ref)
     return detector
 
@@ -237,6 +237,15 @@ def test_ibdd_needs_n_consecutive_crossings():
         detector = _fitted_ibdd(x_ref, n_consecutive=n_consecutive)
         far = np.full((n_consecutive, 2), 100.0)
         assert _detections(detector, far) == [n_consecutive]
+
+
+def test_ibdd_seed_comes_from_numpy_when_not_given():
+    np.random.seed(5)
+    first = detectors.IBDD(window_size=10)
+    np.random.seed(5)
+    second = detectors.IBDD(window_size=10)
+    assert first.random_seed == second.random_seed
+    assert first.get_params()["random_seed"] == first.random_seed
 
 
 def test_ibdd_constant_stream_is_not_drift():
