@@ -32,6 +32,11 @@ class Schema:
     :meth:`from_custom` method.
     """
 
+    # Caches used to check instances. They are filled on first use. The defaults
+    # are on the class so that a schema pickled by an older version still works.
+    _num_features: int | None = None
+    _nominal_indexes: dict[int, dict[str, int]] | None = None
+
     def __init__(self, moa_header: InstancesHeader):
         """Construct a schema by wrapping a ``InstancesHeader``.
 
@@ -99,6 +104,36 @@ class Schema:
     def get_num_attributes(self) -> int:
         """Return the number of attributes excluding the target attribute."""
         return self._moa_header.numAttributes() - self._moa_header.numOutputAttributes()
+
+    def _check_features(self, x: np.ndarray) -> None:
+        """Raise a ``ValueError`` if ``x`` is not a vector with one value per feature.
+
+        The number of features is cached, so that callers can compare shapes
+        without a call to Java.
+        """
+        if self._num_features is None:
+            self._num_features = int(self.get_num_attributes())
+        if x.shape != (self._num_features,):
+            raise ValueError(
+                f"Expected a feature vector with {self._num_features} values, "
+                f"got an array with shape {x.shape}."
+            )
+
+    def _get_nominal_indexes(self, attr_index: int) -> dict[str, int]:
+        """Return a map from value to index for the nominal attribute ``attr_index``.
+
+        ``attr_index`` counts the target, as in the MOA header. Use this instead
+        of the Java ``Attribute.indexOfValue``, which adds an unknown value to
+        the attribute.
+        """
+        if self._nominal_indexes is None:
+            self._nominal_indexes = {}
+        indexes = self._nominal_indexes.get(attr_index)
+        if indexes is None:
+            values = self._moa_header.attribute(attr_index).getAttributeValues()
+            indexes = {str(value): i for i, value in enumerate(values)}
+            self._nominal_indexes[attr_index] = indexes
+        return indexes
 
     def get_num_nominal_attributes(self) -> int:
         """Return the number of nominal attributes."""
