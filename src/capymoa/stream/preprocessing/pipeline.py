@@ -470,18 +470,22 @@ class BasePipeline(PipelineElement):
     ) -> tuple[Instance, LabelProbabilities | None]:
         """Pass an instance through once, asking each classifier for probabilities.
 
-        Transformers transform, nested pipelines are entered, and drift
-        detectors are skipped. Returns the instance and the last classifier's
-        probabilities, or ``proba`` if there is no classifier.
+        Nested pipelines are entered and drift detectors are skipped. Every
+        other element, including a custom one, gets ``pass_forward_predict``
+        with no prediction, and the instance it returns moves on. Returns the
+        instance and the last classifier's probabilities, or ``proba`` if
+        there is no classifier.
         """
         inst = instance
         for element in self.elements:
-            if isinstance(element, TransformerPipelineElement):
-                inst = element.transformer.transform_instance(inst)
-            elif isinstance(element, ClassifierPipelineElement):
+            if isinstance(element, ClassifierPipelineElement):
                 proba = element.predict_proba(inst)
-            elif isinstance(element, BasePipeline):
+            elif isinstance(element, DriftDetectorPipelineElement):
+                continue
+            elif _is_plain_pipeline(element):
                 inst, proba = element._predict_proba_steps(inst, proba)
+            else:
+                inst, _pred = element.pass_forward_predict(inst, None)
         return inst, proba
 
     def __str__(self):
@@ -501,6 +505,20 @@ class BasePipeline(PipelineElement):
         except Exception:  # noqa: BLE001
             # A display hook must never raise. None makes Jupyter show plain text.
             return None
+
+
+def _is_plain_pipeline(element: Any) -> bool:
+    """Return whether ``element`` is a pipeline that passes instances as usual.
+
+    A subclass that changes how instances pass through is treated as a custom
+    element, so its own methods are called.
+    """
+    cls = type(element)
+    return (
+        isinstance(element, BasePipeline)
+        and cls.pass_forward is BasePipeline.pass_forward
+        and cls.pass_forward_predict is BasePipeline.pass_forward_predict
+    )
 
 
 class ClassifierPipeline(BasePipeline, Classifier):
@@ -538,8 +556,9 @@ class ClassifierPipeline(BasePipeline, Classifier):
     def predict_proba(self, instance: Instance) -> LabelProbabilities:
         """Return the class probabilities for an instance.
 
-        The instance passes through the transformers, as in :meth:`predict`,
-        and the last classifier in the pipeline gives the probabilities.
+        The instance passes through the pipeline as in :meth:`predict`, and
+        the last classifier in the pipeline gives the probabilities. A custom
+        element gets ``pass_forward_predict`` with no prediction.
 
         Drift detectors are not updated. Only :meth:`predict` updates them, so
         calling both for the same instance updates each detector once.

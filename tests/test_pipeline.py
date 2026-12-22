@@ -536,6 +536,73 @@ def test_predict_proba_finds_a_classifier_inside_a_nested_base_pipeline(elec):
         pipeline.train(instance)
 
 
+class _AddToFirstFeature:
+    """A custom element that adds ``amount`` to the first feature when predicting."""
+
+    def __init__(self, schema, amount):
+        self.schema = schema
+        self.amount = amount
+
+    def _shifted(self, instance):
+        x = instance.x.copy()
+        x[0] += self.amount
+        return LabeledInstance.from_array(self.schema, x, instance.y_index)
+
+    def pass_forward(self, instance):
+        return self._shifted(instance)
+
+    def pass_forward_predict(self, instance, prediction=None):
+        return self._shifted(instance), prediction
+
+    def get_schema(self):
+        return self.schema
+
+    def get_input_schema(self):
+        return self.schema
+
+
+class _Identity(Transformer):
+    """Returns every instance unchanged."""
+
+    def __init__(self, schema):
+        self.schema = schema
+
+    def transform_instance(self, instance):
+        return instance
+
+    def get_schema(self):
+        return self.schema
+
+    def restart(self):
+        pass
+
+
+class _ShiftWhenPredicting(TransformerPipelineElement):
+    """A subclass that changes the instance before the wrapped transformer."""
+
+    def pass_forward_predict(self, instance, prediction=None):
+        x = instance.x.copy()
+        x[0] += 100
+        moved = LabeledInstance.from_array(instance.schema, x, instance.y_index)
+        return super().pass_forward_predict(moved, prediction)
+
+
+@pytest.mark.parametrize("subclass", [False, True])
+def test_predict_proba_passes_through_custom_elements(elec, subclass):
+    schema = elec.get_schema()
+    if subclass:
+        step = _ShiftWhenPredicting(_Identity(schema))
+    else:
+        step = _AddToFirstFeature(schema, 100)
+    classifier = _RecordingClassifier(schema)
+    pipeline = ClassifierPipeline([step]).add_classifier(classifier)
+    instance = elec.next_instance()
+    pipeline.predict(instance)
+    pipeline.predict_proba(instance)
+    by_predict, by_proba = classifier.seen
+    assert by_predict[0] == by_proba[0] == instance.x[0] + 100
+
+
 def test_predict_proba_without_a_classifier_raises(elec):
     pipeline = ClassifierPipeline().add_transformer(_normaliser(elec.get_schema()))
     with pytest.raises(ValueError, match="no classifier"):
