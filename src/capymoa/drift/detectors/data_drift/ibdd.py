@@ -6,6 +6,8 @@ from typing import Any
 
 import numpy as np
 
+from capymoa.base._seed import resolve_seed
+
 from .base import BaseDataDriftDetector, DataDriftResult
 
 
@@ -78,7 +80,7 @@ class IBDD(BaseDataDriftDetector):
     >>> import numpy as np
     >>> from capymoa.drift.detectors import IBDD
     >>> rng = np.random.default_rng(42)
-    >>> detector = IBDD(window_size=100, seed=42)
+    >>> detector = IBDD(window_size=100, random_seed=42)
     >>> detector.fit(rng.normal(0, 1, size=(100, 5)))
     >>> for x in rng.normal(3, 1, size=(100, 5)):
     ...     detector.add_element(x)
@@ -105,7 +107,7 @@ class IBDD(BaseDataDriftDetector):
         n_consecutive: int = 3,
         n_permutations: int = 20,
         update_interval: int = 50,
-        seed: int | None = None,
+        random_seed: int | None = None,
         auto_fit_samples: int | None = None,
     ) -> None:
         """Create an IBDD data drift detector.
@@ -119,7 +121,8 @@ class IBDD(BaseDataDriftDetector):
             to estimate the first thresholds. At least 2. The paper uses 20.
         :param update_interval: The thresholds are estimated again after more
             than this number of steps without a change. The paper uses 50.
-        :param seed: Seed for the shuffles.
+        :param random_seed: Seed for the shuffles. If ``None``, a seed is drawn
+            from NumPy's global random number generator.
         :param auto_fit_samples: Number of initial samples for auto-fit. At
             least *window_size*. The reference window is the last
             *window_size* of them.
@@ -139,7 +142,7 @@ class IBDD(BaseDataDriftDetector):
         self._n_consecutive = n_consecutive
         self._n_permutations = n_permutations
         self._update_interval = update_interval
-        self._seed = seed
+        self.random_seed = resolve_seed(random_seed)
         self._initial_thresholds: tuple[float, float] | None = None
         self._upper: float | None = None
         self._lower: float | None = None
@@ -185,7 +188,7 @@ class IBDD(BaseDataDriftDetector):
 
     def _fit(self, X: np.ndarray) -> None:
         self._X_ref = np.array(X[-self._window_size :], dtype=float)
-        rng = np.random.default_rng(self._seed)
+        rng = np.random.default_rng(self.random_seed)
         order = np.arange(self._window_size)
         deviations = []
         for _ in range(self._n_permutations):
@@ -304,6 +307,6 @@ class IBDD(BaseDataDriftDetector):
             "n_consecutive": self._n_consecutive,
             "n_permutations": self._n_permutations,
             "update_interval": self._update_interval,
-            "seed": self._seed,
+            "random_seed": self.random_seed,
             "auto_fit_samples": self._auto_fit_samples,
         }
