@@ -123,6 +123,7 @@ _DATA_DRIFT_DETECTORS = [
     ("D3", {"window_size": 30, "threshold": 0.6, "seed": 0}),
     ("EnergyDistance", {"window_size": 30, "threshold": 0.5}),
     ("Hellinger", {"window_size": 30, "num_bins": 5, "threshold": 0.2}),
+    ("IBDD", {"window_size": 30, "seed": 0}),
     ("JensenShannon", {"window_size": 30, "num_bins": 5, "threshold": 0.4}),
     ("KLDivergence", {"window_size": 30, "num_bins": 5, "threshold": 0.3}),
     ("KolmogorovSmirnov", {"window_size": 30}),
@@ -196,6 +197,127 @@ def test_data_drift_warning_zone_is_bool(name, kwargs):
     """detected_warning() must return False (not None) for data drift detectors."""
     det = _make_detector(name, kwargs)
     assert det.detected_warning() is False
+
+
+# ---------------------------------------------------------------------------
+# IBDD keeps state between steps, so it needs its own tests
+# ---------------------------------------------------------------------------
+
+
+def _fitted_ibdd(x_ref, **kwargs):
+    detector = detectors.IBDD(window_size=len(x_ref), seed=0, **kwargs)
+    detector.fit(x_ref)
+    return detector
+
+
+def _detections(detector, stream):
+    for x in stream:
+        detector.add_element(x)
+    return list(detector.detection_index)
+
+
+def test_ibdd_few_false_alarms_on_stationary_data():
+    x = np.random.default_rng(0).normal(size=(2000, 2))
+    detector = _fitted_ibdd(x[:1000])
+    assert len(_detections(detector, x[1000:])) <= 3
+
+
+@pytest.mark.parametrize("scale,loc", [(1.0, 3.0), (0.1, 0.0)], ids=["up", "down"])
+def test_ibdd_detects_a_sudden_change_soon(scale, loc):
+    """A larger MSD crosses the upper threshold, a smaller one the lower."""
+    rng = np.random.default_rng(1)
+    detector = _fitted_ibdd(rng.normal(size=(100, 5)))
+    drifts = _detections(detector, rng.normal(loc, scale, size=(100, 5)))
+    assert drifts and drifts[0] <= 50
+
+
+def test_ibdd_needs_n_consecutive_crossings():
+    x_ref = np.random.default_rng(2).normal(size=(50, 2))
+    for n_consecutive in (1, 4):
+        detector = _fitted_ibdd(x_ref, n_consecutive=n_consecutive)
+        far = np.full((n_consecutive, 2), 100.0)
+        assert _detections(detector, far) == [n_consecutive]
+
+
+def test_ibdd_constant_stream_is_not_drift():
+    detector = _fitted_ibdd(np.ones((20, 3)))
+    assert _detections(detector, np.ones((200, 3))) == []
+
+
+def test_ibdd_reset_goes_back_to_the_fitted_state():
+    rng = np.random.default_rng(3)
+    x_ref = rng.normal(size=(50, 2))
+    stream = np.vstack([rng.normal(size=(200, 2)), rng.normal(3, 1, size=(100, 2))])
+    detector = _fitted_ibdd(x_ref)
+    thresholds = detector.lower_threshold, detector.upper_threshold
+    first = _detections(detector, stream)
+    assert first
+
+    detector.reset(clean_history=True)
+    assert detector.upper_threshold is None
+    detector.fit(x_ref)
+    assert _detections(detector, stream) == first
+
+    detector.reset()
+    assert (detector.lower_threshold, detector.upper_threshold) == thresholds
+    n = detector.idx
+    assert _detections(detector, stream)[len(first) :] == [n + i for i in first]
+
+
+def test_ibdd_compare_does_not_change_state():
+    x_ref = np.random.default_rng(4).normal(size=(30, 2))
+    detector = _fitted_ibdd(x_ref)
+    thresholds = detector.lower_threshold, detector.upper_threshold
+    assert detector.compare(x_ref + 10).is_drift
+    assert (detector.lower_threshold, detector.upper_threshold) == thresholds
+    assert detector.detection_index == []
+    with pytest.raises(ValueError, match="same shape"):
+        detector.compare(x_ref[:10])
+
+
+def test_ibdd_reference_is_the_last_window_of_auto_fit():
+    x = np.random.default_rng(5).normal(size=(60, 2))
+    detector = detectors.IBDD(window_size=40, auto_fit_samples=60)
+    _detections(detector, x)
+    assert np.array_equal(detector.X_ref, x[-40:])
+
+
+@pytest.mark.parametrize(
+    "kwargs",
+    [
+        {"window_size": 1},
+        {"window_size": 10.0},
+        {"window_size": 10, "n_consecutive": 0},
+        {"window_size": 10, "n_permutations": 1},
+        {"window_size": 10, "update_interval": 0},
+        {"window_size": 10, "auto_fit_samples": 9},
+    ],
+)
+def test_ibdd_invalid_parameters(kwargs):
+    with pytest.raises(ValueError):
+        detectors.IBDD(**kwargs)
+
+
+@pytest.mark.parametrize("bad", [np.nan, np.inf])
+def test_ibdd_invalid_inputs(bad):
+    detector = detectors.IBDD(window_size=10)
+    with pytest.raises(ValueError, match="at least window_size"):
+        detector.fit(np.zeros((9, 2)))
+    with pytest.raises(ValueError, match="NaN or infinity"):
+        detector.fit(np.full((10, 2), bad))
+    assert detector.is_fitted is False
+
+    detector.fit(np.zeros((10, 2)))
+    with pytest.raises(ValueError, match="NaN or infinity"):
+        detector.add_element(np.array([0.0, bad]))
+    with pytest.raises(ValueError, match="Expected 2"):
+        detector.add_element(np.zeros(3))
+    assert detector.idx == 0
+
+    auto = detectors.IBDD(window_size=10, auto_fit_samples=10)
+    auto.add_element(np.zeros(2))
+    with pytest.raises(ValueError, match="Expected 2"):
+        auto.add_element(np.zeros(3))
 
 
 # ---------------------------------------------------------------------------

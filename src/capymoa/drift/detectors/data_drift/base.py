@@ -347,7 +347,7 @@ class BaseDataDriftDetector(BaseDriftDetector):
 
         if len(self._window) >= self._window_size:
             X_test = np.vstack(self._window)
-            self._result = self._run_comparison(self._X_ref, X_test)
+            self._result = self._stream_comparison(self._X_ref, X_test)
             self.in_concept_change = self._result.is_drift
         else:
             self.in_concept_change = False
@@ -402,6 +402,16 @@ class BaseDataDriftDetector(BaseDriftDetector):
             # Restore auto-fit buffer if auto-fit mode was configured
             if self._auto_fit_samples is not None:
                 self._ref_buffer = []
+
+    def _stream_comparison(
+        self, X_ref: np.ndarray, X_test: np.ndarray
+    ) -> DataDriftResult:
+        """Compare the current window during :meth:`add_element`.
+
+        Override this in a detector that keeps state from one step to the
+        next, so that :meth:`compare` does not change that state.
+        """
+        return self._run_comparison(X_ref, X_test)
 
     def _run_comparison(self, X_ref: np.ndarray, X_test: np.ndarray) -> DataDriftResult:
         """Route to univariate (per-feature) or multivariate comparison."""
