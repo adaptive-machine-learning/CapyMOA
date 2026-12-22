@@ -16,7 +16,8 @@ from jpype import JArray, JDouble, JInt
 from moa.core import InstanceExample
 
 from capymoa.core import Instance, LabeledInstance, RegressionInstance
-from capymoa.stream import CSVStream, Schema, stream_from_file
+from capymoa.core._instance import _MISSING_NOMINAL_VALUES
+from capymoa.stream import CSVStream, NumpyStream, Schema, stream_from_file
 
 # Logical row shared by both representations: f1=1.1, f2=0.0, f3=2.0, target=<last>.
 # f2 is deliberately 0.0 so the sparse instance can omit it and still be genuinely
@@ -129,7 +130,6 @@ def test_from_array_accepts_a_missing_label(y_index):
         (["20", "0.5", "summer", "yess"], "'yess' for attribute 'class'.*'yes', 'no'"),
         (["20", "0.5", "7", "yes"], "'7' for attribute 'season'.*from 0 to 1"),
         (["20", "0.5", "summer", "7"], "'7' for attribute 'class'.*from 0 to 1"),
-        (["20", "0.5", "", "yes"], "'' for attribute 'season'"),
         (["20", "0.5"], "Expected 4 values.*got 2"),
         (["20", "0.5", "summer", "yes", "1"], "Expected 4 values.*got 5"),
     ],
@@ -186,3 +186,50 @@ def test_csv_stream_error_names_the_line():
     with pytest.raises(ValueError, match="'maybe'") as error:
         stream.next_instance()
     assert error.value.__notes__ == ["On line 4 of the CSV data."]
+
+
+@pytest.mark.parametrize("missing", ["", "NA", "NaN", "None"])
+def test_from_csv_row_reads_missing_markers_in_a_nominal_column(missing):
+    schema = _weather_schema()
+    before = str(schema)
+    instance = LabeledInstance.from_csv_row(schema, ["20", "0.5", missing, missing])
+    assert np.isnan(instance.x[2])
+    assert instance.y_index == -1
+    assert str(schema) == before
+
+
+def test_from_csv_row_keeps_a_declared_value_that_looks_missing():
+    schema = Schema.from_custom(
+        ["region", "class"],
+        "class",
+        categories={"region": ["EU", "NA"], "class": ["yes", "no"]},
+    )
+    assert LabeledInstance.from_csv_row(schema, ["NA", "yes"]).x[0] == 1
+
+
+def test_missing_markers_are_those_of_pandas(tmp_path):
+    """The file is read twice: by pandas for the schema, then row by row."""
+    path = tmp_path / "missing.csv"
+    cells = ["red", "blue", *sorted(_MISSING_NOMINAL_VALUES), "?"]
+    path.write_text("f,g,class\n" + "".join(f"{c},1,yes\n" for c in cells))
+    stream = stream_from_file(path, target_type="categorical")
+    x = [instance.x[0] for instance in stream]
+    assert x[:2] == [1, 0]
+    assert np.isnan(x[2:]).all()
+
+
+@pytest.mark.parametrize("y", [[1, 2, 1], [0, 2, 2], [1.0, 2.0, np.nan]])
+def test_numpy_stream_explains_labels_that_are_not_indexes(y):
+    with pytest.raises(ValueError, match=r"from 0 to 1, but got 2.*0\.16.*np\.unique"):
+        NumpyStream(np.zeros((3, 2)), np.array(y))
+
+
+def test_numpy_stream_accepts_indexes_and_missing_labels():
+    x = np.zeros((3, 2))
+    assert [i.y_index for i in NumpyStream(x, np.array([0, 1, np.nan]))] == [0, 1, -1]
+    assert [i.y_index for i in NumpyStream(x, np.array([0, 1, -1]))] == [0, 1, -1]
+    # The conversion that the error suggests
+    y = np.unique(np.array([1, 2, 1]), return_inverse=True)[1]
+    assert [i.y_index for i in NumpyStream(x, y)] == [0, 1, 0]
+    regression = NumpyStream(x, np.array([5.0, 7.0, 9.0]), target_type="numeric")
+    assert [i.y_value for i in regression] == [5.0, 7.0, 9.0]

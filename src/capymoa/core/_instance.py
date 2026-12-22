@@ -41,6 +41,14 @@ TargetValue = double
 Alias for a dependent variable in a regression task.
 """
 
+# What ``pandas.read_csv`` reads as missing. ``stream_from_file`` uses pandas to
+# find the values of a nominal column, so these are never in its schema.
+_MISSING_NOMINAL_VALUES = frozenset(
+    ["", "#N/A", "#N/A N/A", "#NA", "-1.#IND", "-1.#QNAN", "-NaN", "-nan"]
+    + ["1.#IND", "1.#QNAN", "<NA>", "N/A", "NA", "NULL", "NaN", "None"]
+    + ["n/a", "nan", "null"]
+)
+
 
 def _features_to_string(
     x: np.ndarray, prefix: str = "\n    x=", suffix: str = ","
@@ -161,7 +169,9 @@ class Instance:
         """Create an instance from a CSV row.
 
         A nominal value is either one of the values declared in the schema or a
-        number used as the index of a value. ``?`` is a missing value. An error
+        number used as the index of a value. ``?`` is a missing value. An empty
+        cell, ``NA``, or another marker that pandas reads as missing is also a
+        missing value in a nominal column, unless the schema declares it. An error
         does not change the schema.
 
         >>> from capymoa.stream import Schema
@@ -225,6 +235,9 @@ class Instance:
                     declared = index is not None or f"{value}.0" in indexes
                     if int(value) < len(indexes) or declared:
                         index = int(value)
+                if index is None and value in _MISSING_NOMINAL_VALUES:
+                    instance.setMissing(attr_idx)
+                    continue
                 if index is None:
                     valid = ", ".join(repr(v) for v in indexes)
                     raise ValueError(
