@@ -139,6 +139,29 @@ class EWC(TorchMixin[_EWCModule], BatchClassifier, Handler):
     the Fisher diagonals, but instead we use a replay buffer to approximate the active
     task distribution.
 
+    :func:`~capymoa.ocl.evaluate_ocl` tells the learner when each task starts. The
+    penalty is used from the second task on. ``lambda_`` sets the weight of the
+    penalty (0 turns it off). Tune it together with the learning rate, because a
+    value that is too large can make training diverge.
+
+    >>> from capymoa.core.torch.ann import Perceptron
+    >>> from capymoa.ocl.strategy import EWC
+    >>> from capymoa.ocl.datasets import TinySplitMNIST
+    >>> from capymoa.ocl import evaluate_ocl
+    >>> import torch
+    >>> _ = torch.manual_seed(0)
+    >>> scenario = TinySplitMNIST()
+    >>> model = Perceptron(scenario.schema)
+    >>> optimiser = torch.optim.SGD(model.parameters(), lr=0.05)
+    >>> learner = EWC(scenario.schema, model, optimiser, lambda_=100.0)
+    >>> results = evaluate_ocl(
+    ...     learner,
+    ...     scenario.train_loaders(32),
+    ...     scenario.test_loaders(32),
+    ... )
+    >>> print(f"{results['accuracy_final']*100:.1f}%")
+    20.0%
+
     ..  [#f1] Kirkpatrick, J., Pascanu, R., Rabinowitz, N., Veness, J., Desjardins, G.,
         Rusu, A. A., Milan, K., Quan, J., Ramalho, T., Grabska-Barwinska, A., Hassabis,
         D., Clopath, C., Kumaran, D., & Hadsell, R. (2017). Overcoming catastrophic
