@@ -32,6 +32,29 @@ class LWF(TorchMixin[_LWFModule], BatchClassifier, Handler):
     predictions from a frozen teacher snapshot of the previous task while learning the
     current task.
 
+    :func:`~capymoa.ocl.evaluate_ocl` tells the learner when each task starts. The
+    teacher is used from the second task on. ``alpha`` sets the weight of the
+    distillation loss (0 turns it off). ``temperature`` softens the predictions that
+    are distilled (higher is softer).
+
+    >>> from capymoa.core.torch.ann import Perceptron
+    >>> from capymoa.ocl.strategy import LWF
+    >>> from capymoa.ocl.datasets import TinySplitMNIST
+    >>> from capymoa.ocl import evaluate_ocl
+    >>> import torch
+    >>> _ = torch.manual_seed(0)
+    >>> scenario = TinySplitMNIST()
+    >>> model = Perceptron(scenario.schema)
+    >>> optimiser = torch.optim.SGD(model.parameters(), lr=0.1)
+    >>> learner = LWF(scenario.schema, model, optimiser, alpha=5.0, temperature=2.0)
+    >>> results = evaluate_ocl(
+    ...     learner,
+    ...     scenario.train_loaders(32),
+    ...     scenario.test_loaders(32),
+    ... )
+    >>> print(f"{results['accuracy_final']*100:.1f}%")
+    35.0%
+
     ..  [#f1] Li, Z., & Hoiem, D. (2016). Learning without forgetting. CoRR,
         abs/1606.09282. http://arxiv.org/abs/1606.09282
     """
