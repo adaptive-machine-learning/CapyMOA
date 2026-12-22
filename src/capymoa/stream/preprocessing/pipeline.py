@@ -320,41 +320,83 @@ def _prediction_source(steps: list[_Step]) -> int | None:
     """
     source = None
     for i, step in enumerate(steps):
-        if _kind(step.element) is _CUSTOM:
+        if not _kind(step.element).built_in_predict:
             source = None
         elif hasattr(step.element, "_predict_now"):
             source = i
     return source
 
 
-#: How a pipeline treats an element; see :func:`_kind`.
-_NESTED, _BUILT_IN, _CUSTOM = "nested", "built-in", "custom"
-_kinds: dict[type, str] = {}
+class _Kind(NamedTuple):
+    """How a pipeline treats an element, for predicting and for training.
+
+    An override changes only the method it overrides: a subclass that
+    overrides ``pass_forward`` trains its own way but predicts as usual.
+    """
+
+    #: A pipeline whose ``pass_forward_predict`` is the usual one: predicting
+    #: enters it and records its elements' steps.
+    enter_predict: bool
+    #: A pipeline whose ``pass_forward`` is the usual one: training enters it.
+    enter_train: bool
+    #: A built-in element whose ``pass_forward_predict`` is the usual one: its
+    #: learner may be asked again.
+    built_in_predict: bool
+    #: A built-in element whose ``pass_forward`` is the usual one: training
+    #: may reuse its recorded step.
+    built_in_train: bool
 
 
-def _kind(element: Any) -> str:
+_kinds: dict[type, _Kind] = {}
+
+
+def _kind(element: Any) -> _Kind:
     """Return how a pipeline treats ``element``.
 
-    ``_NESTED`` for a pipeline it enters, ``_BUILT_IN`` for a built-in element
-    whose recorded work it reuses, and ``_CUSTOM`` for anything else. A
-    subclass that overrides ``pass_forward`` or ``pass_forward_predict`` is
-    custom, so its own methods are always called. Cached by class, because
-    isinstance is slow on classes derived from a Protocol.
+    Cached by class, because isinstance is slow on classes derived from a
+    Protocol.
     """
     cls = type(element)
     kind = _kinds.get(cls)
     if kind is None:
-        kind = _CUSTOM
-        for base in (BasePipeline, *_BUILT_IN_ELEMENTS):
-            if (
-                issubclass(cls, base)
-                and cls.pass_forward is base.pass_forward
-                and cls.pass_forward_predict is base.pass_forward_predict
-            ):
-                kind = _NESTED if base is BasePipeline else _BUILT_IN
-                break
+        base = next(
+            (b for b in (BasePipeline, *_BUILT_IN_ELEMENTS) if issubclass(cls, b)),
+            None,
+        )
+        same_predict = (
+            base is not None and cls.pass_forward_predict is base.pass_forward_predict
+        )
+        same_train = base is not None and cls.pass_forward is base.pass_forward
+        pipeline = base is BasePipeline
+        kind = _Kind(
+            enter_predict=pipeline and same_predict,
+            enter_train=pipeline and same_train,
+            built_in_predict=not pipeline and same_predict,
+            built_in_train=not pipeline and same_train,
+        )
         _kinds[cls] = kind
     return kind
+
+
+def _contains_classifier(pipeline: Any) -> bool:
+    """Return whether a classifier is anywhere inside ``pipeline``."""
+    return any(
+        isinstance(element, ClassifierPipelineElement)
+        or (isinstance(element, BasePipeline) and _contains_classifier(element))
+        for element in pipeline.elements
+    )
+
+
+def _current_prediction(steps: list[_Step], prediction: Any) -> Any:
+    """Return what the learner that gave ``prediction`` predicts now.
+
+    ``prediction`` is returned unchanged if it cannot be asked again.
+    """
+    source = _prediction_source(steps)
+    if source is None:
+        return prediction
+    step = steps[source]
+    return step.element._predict_now(step.instance)  # type: ignore[attr-defined]
 
 
 class _Replay:
@@ -367,6 +409,8 @@ class _Replay:
     def __init__(self, steps: list[_Step]):
         self._steps = iter(steps)
         self._stopped = False
+        #: Whether the prediction was refreshed before the first new step.
+        self.refreshed = False
 
     def next_for(self, element: PipelineElement) -> _Step | None:
         """Return the recorded step for ``element``, or ``None``."""
@@ -453,12 +497,17 @@ class BasePipeline(PipelineElement):
     If an element is added to a nested pipeline while an instance waits, the
     steps before it are kept, and the new step and the steps after it are
     processed as new, the next time the pipeline predicts or trains on the
-    instance. Steps after the new one may see the instance twice.
+    instance. The new step gets the learner's current prediction. Steps after
+    it may see the instance twice.
 
     A custom :class:`PipelineElement` keeps its own behaviour: ``train`` calls
     its ``pass_forward`` and uses what it returns. A subclass of a built-in
-    element or pipeline that overrides ``pass_forward`` or
-    ``pass_forward_predict`` counts as custom. This has two costs:
+    element or pipeline counts as custom only for the method it overrides:
+    overriding ``pass_forward`` changes how it trains, and overriding
+    ``pass_forward_predict`` changes how it predicts. A nested pipeline that
+    overrides ``pass_forward_predict`` hides its elements, so
+    ``predict_proba`` raises if the last classifier is inside it. Custom
+    elements have two costs:
 
     * The steps after a custom element are processed again when the pipeline
       trains, so they see a predicted instance twice, even if the custom
@@ -708,16 +757,20 @@ class BasePipeline(PipelineElement):
 
         A nested pipeline records its steps in the same list. With ``replay``,
         steps recorded earlier are reused while they match, and the rest is
-        processed as new.
+        processed as new. The first new step gets the learner's current
+        prediction, not the recorded one.
         """
         inst = instance
         pred = prediction
         for element in self.elements:
-            if _kind(element) is _NESTED:
+            if _kind(element).enter_predict:
                 inst, pred = element._predict_steps(inst, pred, steps, replay)  # type: ignore[attr-defined]
                 continue
             step = None if replay is None else replay.next_for(element)
             if step is None:
+                if replay is not None and not replay.refreshed:
+                    replay.refreshed = True
+                    pred = _current_prediction(steps, pred)
                 inst, pred = element.pass_forward_predict(inst, pred)
                 step = _Step(element, inst, pred)
             else:
@@ -738,11 +791,17 @@ class BasePipeline(PipelineElement):
         inst = instance
         for element in self.elements:
             kind = _kind(element)
-            if kind is _NESTED:
+            if kind.enter_train:
                 inst = element._train_steps(inst, replay)  # type: ignore[attr-defined]
                 continue
+            if kind.enter_predict:
+                # A pipeline that trains its own way: its recorded steps are
+                # not used, and the rest is processed as new.
+                inst = element.pass_forward(inst)
+                replay.stop()
+                continue
             step = replay.next_for(element)
-            if step is None or kind is _CUSTOM:
+            if step is None or not kind.built_in_train:
                 inst = element.pass_forward(inst)
                 if step is not None:
                     # A custom element: what it returns replaces the record.
@@ -882,12 +941,20 @@ class ClassifierPipeline(BasePipeline, Classifier):
 
         :param instance: Instance to classify.
         :returns: One probability per class.
-        :raises ValueError: If the pipeline has no classifier.
+        :raises ValueError: If the pipeline has no classifier, or the last one
+            is inside a pipeline that overrides ``pass_forward_predict``.
         """
         entry, _new = self._entry(instance)
         for step in reversed(entry.steps):
             if isinstance(step.element, ClassifierPipelineElement):
                 return step.element.predict_proba(step.instance)
+            if isinstance(step.element, BasePipeline) and _contains_classifier(
+                step.element
+            ):
+                raise ValueError(
+                    "Cannot reach the last classifier: it is inside a pipeline "
+                    "that overrides pass_forward_predict."
+                )
         raise ValueError("This pipeline has no classifier to predict with.")
 
 

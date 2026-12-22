@@ -670,8 +670,8 @@ def test_predict_proba_enters_a_nested_pipeline_that_overrides_only_training(
     pipeline.add_pipeline_element(inner)
     instance = elec.next_instance()
     np.testing.assert_array_equal(pipeline.predict_proba(instance), [0, 1])
-    assert monitor.calls == 0
     assert pipeline.predict(instance) == 1
+    # The nested detector saw the instance once.
     assert monitor.calls == 1
 
 
@@ -1225,6 +1225,78 @@ def test_steps_after_a_custom_element_see_a_predicted_instance_again(elec):
     pipeline.train(instance)
     assert len(recorder.transformed) == 2
     assert len(recorder.trained) == 1
+
+
+class _TrainsItsOwnWay(ClassifierPipelineElement):
+    """A classifier element that overrides only how it trains."""
+
+    def __init__(self, learner):
+        super().__init__(learner)
+        self.trained = 0
+
+    def pass_forward(self, instance):
+        self.trained += 1
+        return super().pass_forward(instance)
+
+
+def test_a_training_override_on_a_learner_keeps_predictions_live(elec):
+    schema = elec.get_schema()
+    element = _TrainsItsOwnWay(_RecordingClassifier(schema))
+    pipeline = ClassifierPipeline([element])
+    waiting = elec.next_instance()
+    assert pipeline.predict(waiting) == 0
+    pipeline.train(LabeledInstance.from_array(schema, elec.next_instance().x, 1))
+    assert pipeline.predict(waiting) == 1
+    np.testing.assert_array_equal(pipeline.predict_proba(waiting), [0, 1])
+    pipeline.train(waiting)
+    # The override ran for both instances, with and without a prediction.
+    assert element.trained == 2
+
+
+class _CountsItsTraining(BasePipeline):
+    """A nested pipeline that overrides only how it trains."""
+
+    trained = 0
+
+    def pass_forward(self, instance):
+        self.trained += 1
+        return super().pass_forward(instance)
+
+
+def test_a_nested_pipeline_with_a_training_override_trains_its_own_way(elec):
+    schema = elec.get_schema()
+    classifier = _RecordingClassifier(schema)
+    inner = _CountsItsTraining().add_pipeline_element(
+        ClassifierPipelineElement(classifier)
+    )
+    pipeline = ClassifierPipeline([inner])
+    instance = elec.next_instance()
+    assert pipeline.predict(instance) == 0
+    pipeline.train(instance)
+    assert inner.trained == 1
+    assert classifier.trained == [tuple(instance.x)]
+
+
+@pytest.mark.parametrize("waiting", [False, True])
+def test_a_step_added_while_waiting_gets_the_current_prediction(elec, waiting):
+    schema = elec.get_schema()
+    inner = BasePipeline()
+    pipeline = (
+        ClassifierPipeline()
+        .add_classifier(_RecordingClassifier(schema))
+        .add_pipeline_element(inner)
+        .add_classifier(_AboveFifty(schema))
+    )
+    instance = elec.next_instance()
+    if waiting:
+        pipeline.predict(instance)
+    # The first learner now predicts 1.
+    pipeline.train(LabeledInstance.from_array(schema, elec.next_instance().x, 1))
+    step = _ShiftWhenPredictedOne(schema)
+    inner.add_pipeline_element(step)
+    assert pipeline.predict(instance) == 1
+    np.testing.assert_array_equal(pipeline.predict_proba(instance), [0, 1])
+    assert step.predictions == [1]
 
 
 def test_max_pending_must_not_be_negative():
