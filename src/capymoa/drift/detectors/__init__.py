@@ -74,6 +74,8 @@ Data drift
      - Feature vector (numeric)
    * - :class:`Hellinger`
      - Feature vector (numeric)
+   * - :class:`IBDD`
+     - Feature vector (numeric)
    * - :class:`JensenShannon`
      - Feature vector (numeric)
    * - :class:`KLDivergence`
@@ -94,6 +96,7 @@ from .cusum import CUSUM
 from .data_drift import (
     BNDM,
     D3,
+    IBDD,
     MMD,
     PSI,
     AndersonDarling,
@@ -129,6 +132,7 @@ __all__ = [
     "D3",
     "DDM",
     "EDDM",
+    "IBDD",
     "MMD",
     "OPTWIN",
     "PSI",

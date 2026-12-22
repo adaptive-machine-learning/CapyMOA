@@ -14,6 +14,7 @@ from .cvm import CramerVonMises
 from .d3 import D3
 from .energy_distance import EnergyDistance
 from .hellinger import Hellinger
+from .ibdd import IBDD
 from .js import JensenShannon
 from .kl import KLDivergence
 from .ks import KolmogorovSmirnov
@@ -24,6 +25,7 @@ from .wasserstein import Wasserstein
 __all__ = [
     "BNDM",
     "D3",
+    "IBDD",
     "MMD",
     "PSI",
     "AndersonDarling",
