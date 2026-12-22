@@ -466,27 +466,51 @@ class BasePipeline(PipelineElement):
         return inst, pred
 
     def _predict_proba_steps(
-        self, instance: Instance, proba: LabelProbabilities | None
-    ) -> tuple[Instance, LabelProbabilities | None]:
+        self,
+        instance: Instance,
+        proba: LabelProbabilities | None,
+        pred: Any,
+        last: tuple[PipelineElement, Instance] | None,
+    ) -> tuple[Instance, LabelProbabilities | None, Any, Any]:
         """Pass an instance through once, asking each classifier for probabilities.
 
         Nested pipelines are entered and drift detectors are skipped. Every
         other element, including a custom one, gets ``pass_forward_predict``
-        with no prediction, and the instance it returns moves on. Returns the
-        instance and the last classifier's probabilities, or ``proba`` if
-        there is no classifier.
+        with the prediction :meth:`pass_forward_predict` would give it, and
+        the instance it returns moves on. ``last`` is the classifier whose
+        prediction has not been asked for yet, with its instance: it is asked
+        only if a custom element needs it.
+
+        Returns the instance, the last classifier's probabilities (or
+        ``proba`` if there is no classifier, or ``_HIDDEN`` if the last one is
+        inside a pipeline that overrides ``pass_forward_predict``), the
+        prediction and ``last``.
         """
         inst = instance
         for element in self.elements:
             if isinstance(element, ClassifierPipelineElement):
                 proba = element.predict_proba(inst)
+                last = (element, inst)
             elif isinstance(element, DriftDetectorPipelineElement):
                 continue
-            elif _is_plain_pipeline(element):
-                inst, proba = element._predict_proba_steps(inst, proba)
+            elif _enters_when_predicting(element):
+                inst, proba, pred, last = element._predict_proba_steps(
+                    inst, proba, pred, last
+                )
+            elif (
+                type(element).pass_forward_predict
+                is TransformerPipelineElement.pass_forward_predict
+            ):
+                # Passes the prediction through, so it is not needed yet.
+                inst, pred = element.pass_forward_predict(inst, pred)
             else:
-                inst, _pred = element.pass_forward_predict(inst, None)
-        return inst, proba
+                if isinstance(element, BasePipeline) and _contains_classifier(element):
+                    proba = _HIDDEN
+                if last is not None:
+                    _inst, pred = last[0].pass_forward_predict(last[1], pred)
+                    last = None
+                inst, pred = element.pass_forward_predict(inst, pred)
+        return inst, proba, pred, last
 
     def __str__(self):
         return " | ".join(str(element) for element in self.elements)
@@ -507,18 +531,31 @@ class BasePipeline(PipelineElement):
             return None
 
 
-def _is_plain_pipeline(element: Any) -> bool:
-    """Return whether ``element`` is a pipeline that passes instances as usual.
+def _enters_when_predicting(element: Any) -> bool:
+    """Return whether ``element`` is a pipeline that predicts as usual.
 
-    A subclass that changes how instances pass through is treated as a custom
-    element, so its own methods are called.
+    A pipeline subclass that overrides ``pass_forward_predict`` is treated as
+    a custom element when predicting, so its own method is called. An
+    override of ``pass_forward`` alone does not change how it predicts.
     """
-    cls = type(element)
     return (
         isinstance(element, BasePipeline)
-        and cls.pass_forward is BasePipeline.pass_forward
-        and cls.pass_forward_predict is BasePipeline.pass_forward_predict
+        and type(element).pass_forward_predict is BasePipeline.pass_forward_predict
     )
+
+
+def _contains_classifier(pipeline: BasePipeline) -> bool:
+    """Return whether a classifier is anywhere inside ``pipeline``."""
+    return any(
+        isinstance(element, ClassifierPipelineElement)
+        or (isinstance(element, BasePipeline) and _contains_classifier(element))
+        for element in pipeline.elements
+    )
+
+
+#: Stands for the probabilities of a classifier inside a pipeline that
+#: overrides ``pass_forward_predict``, which cannot be reached.
+_HIDDEN: Any = object()
 
 
 class ClassifierPipeline(BasePipeline, Classifier):
@@ -558,18 +595,27 @@ class ClassifierPipeline(BasePipeline, Classifier):
 
         The instance passes through the pipeline as in :meth:`predict`, and
         the last classifier in the pipeline gives the probabilities. A custom
-        element gets ``pass_forward_predict`` with no prediction.
+        element gets ``pass_forward_predict`` with the prediction
+        :meth:`predict` would give it.
 
         Drift detectors are not updated. Only :meth:`predict` updates them, so
         calling both for the same instance updates each detector once.
 
         :param instance: Instance to classify.
         :returns: One probability per class.
-        :raises ValueError: If the pipeline has no classifier.
+        :raises ValueError: If the pipeline has no classifier, or a nested
+            pipeline that overrides ``pass_forward_predict`` contains one.
         """
-        _inst, proba = self._predict_proba_steps(instance, None)
+        _inst, proba, _pred, _last = self._predict_proba_steps(
+            instance, None, None, None
+        )
         if proba is None:
             raise ValueError("This pipeline has no classifier to predict with.")
+        if proba is _HIDDEN:
+            raise ValueError(
+                "Cannot reach the last classifier: it is inside a pipeline that "
+                "overrides pass_forward_predict."
+            )
         return proba
 
 
