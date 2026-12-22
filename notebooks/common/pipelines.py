@@ -302,7 +302,7 @@ ob_evaluator.accuracy()
 #
 # - When calling `predict`, the pipeline object internally calls `pass_forward_predict` on all elements and then returns the resulting prediction.
 # - When calling `train`, the pipeline object internally calls `pass_forward` on all elements.
-# - Each instance is processed once. The pipeline remembers what it did to predict for an instance, and `train` reuses it. So each transformer transforms an instance once, and each drift detector sees it once. The pipeline recognises an instance by its feature values, so the label can arrive later, on a different object.
+# - Each instance is processed once. The pipeline remembers what it did to predict for an instance, and `train` reuses it. So each transformer transforms an instance once, and each drift detector sees it once. The pipeline recognises an instance by its feature values, so the label can arrive later, on a different object. After a custom pipeline element, the rest of the pipeline sees the instance again when it trains. See `BasePipeline` for the details.
 #
 # Creating a pipeline consists of the following steps:
 #
