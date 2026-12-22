@@ -278,6 +278,16 @@ class DriftDetectorPipelineElement(PipelineElement):
         return f"PE({self.drift_detector!s})"
 
 
+#: Elements whose recorded work a pipeline reuses, unless a subclass overrides
+#: how instances pass through.
+_BUILT_IN_ELEMENTS = (
+    ClassifierPipelineElement,
+    RegressorPipelineElement,
+    TransformerPipelineElement,
+    DriftDetectorPipelineElement,
+)
+
+
 class _Step(NamedTuple):
     """What one element did with an instance when the pipeline predicted."""
 
@@ -298,6 +308,8 @@ class _Entry(NamedTuple):
     #: The position of the learner whose prediction the pipeline returns, or
     #: ``None`` if it cannot be asked again.
     source: int | None
+    #: :attr:`BasePipeline._changes` when the steps were recorded.
+    changes: int
 
 
 def _prediction_source(steps: list[_Step]) -> int | None:
@@ -308,11 +320,41 @@ def _prediction_source(steps: list[_Step]) -> int | None:
     """
     source = None
     for i, step in enumerate(steps):
-        if hasattr(step.element, "_predict_now"):
-            source = i
-        elif not hasattr(step.element, "_train_recorded"):
+        if _kind(step.element) is _CUSTOM:
             source = None
+        elif hasattr(step.element, "_predict_now"):
+            source = i
     return source
+
+
+#: How a pipeline treats an element; see :func:`_kind`.
+_NESTED, _BUILT_IN, _CUSTOM = "nested", "built-in", "custom"
+_kinds: dict[type, str] = {}
+
+
+def _kind(element: Any) -> str:
+    """Return how a pipeline treats ``element``.
+
+    ``_NESTED`` for a pipeline it enters, ``_BUILT_IN`` for a built-in element
+    whose recorded work it reuses, and ``_CUSTOM`` for anything else. A
+    subclass that overrides ``pass_forward`` or ``pass_forward_predict`` is
+    custom, so its own methods are always called. Cached by class, because
+    isinstance is slow on classes derived from a Protocol.
+    """
+    cls = type(element)
+    kind = _kinds.get(cls)
+    if kind is None:
+        kind = _CUSTOM
+        for base in (BasePipeline, *_BUILT_IN_ELEMENTS):
+            if (
+                issubclass(cls, base)
+                and cls.pass_forward is base.pass_forward
+                and cls.pass_forward_predict is base.pass_forward_predict
+            ):
+                kind = _NESTED if base is BasePipeline else _BUILT_IN
+                break
+        _kinds[cls] = kind
+    return kind
 
 
 class _Replay:
@@ -387,12 +429,13 @@ class BasePipeline(PipelineElement):
     """
     The base class for other types of pipelines. Supports transformers and drift detectors.
 
-    **Each instance is processed once.** A :class:`ClassifierPipeline` or
-    :class:`RegressorPipeline` remembers the work it did to predict for an
-    instance, until it trains on that instance. Training then reuses that
-    work. Each transformer transforms the instance once, and each drift
-    detector sees it once, however many times the pipeline predicts for it.
-    The learners train on the instances they predicted for.
+    **Each instance is processed once, with the exceptions below.** A
+    :class:`ClassifierPipeline` or :class:`RegressorPipeline` remembers the
+    work it did to predict for an instance, until it trains on that instance.
+    Training then reuses that work. Each transformer transforms the instance
+    once, and each drift detector sees it once, however many times the
+    pipeline predicts for it. The learners train on the instances they
+    predicted for.
 
     Predicting again for a waiting instance asks the learner again, so
     ``predict`` and ``predict_proba`` follow the learner as it is now. Drift
@@ -405,18 +448,34 @@ class BasePipeline(PipelineElement):
 
     At most ``max_pending`` instances are remembered. If more are waiting, the
     oldest is forgotten, and when it trains it is processed again as a new
-    instance. The same happens to the rest of an instance after a step that
-    changed while it waited, such as an element added to a nested pipeline.
+    instance, so its transformers see it twice.
+
+    If an element is added to a nested pipeline while an instance waits, the
+    steps before it are kept, and the new step and the steps after it are
+    processed as new, the next time the pipeline predicts or trains on the
+    instance. Steps after the new one may see the instance twice.
 
     A custom :class:`PipelineElement` keeps its own behaviour: ``train`` calls
-    its ``pass_forward`` and uses what it returns. The steps after it are
-    processed again. If one comes after the last learner, predicting again
-    returns the first prediction, because asking again could change the
-    element.
+    its ``pass_forward`` and uses what it returns. A subclass of a built-in
+    element or pipeline that overrides ``pass_forward`` or
+    ``pass_forward_predict`` counts as custom. This has two costs:
+
+    * The steps after a custom element are processed again when the pipeline
+      trains, so they see a predicted instance twice, even if the custom
+      element returns it unchanged. A stateful transformer after it may give
+      the learner a different instance for training than for predicting.
+    * If a custom element comes after the last learner, predicting again
+      returns the first prediction, because asking again would call the
+      custom element again. ``predict_proba`` still asks the learner as it is
+      now, so the two can disagree.
 
     Only the pipeline whose ``predict`` or ``train`` you call remembers
     instances. A pipeline nested inside it does not.
     """
+
+    #: Counts elements added to any pipeline. A pipeline checks its remembered
+    #: work again when it changes, in case a nested pipeline changed.
+    _changes = 0
 
     def __init__(
         self,
@@ -555,6 +614,8 @@ class BasePipeline(PipelineElement):
         self.elements.append(element)
         # Work remembered for waiting instances no longer matches the elements.
         self._pending.clear()
+        # This pipeline may be nested in another that remembers instances.
+        BasePipeline._changes += 1
         return self
 
     def add_transformer(self, transformer: Transformer):
@@ -637,23 +698,31 @@ class BasePipeline(PipelineElement):
         return inst, pred
 
     def _predict_steps(
-        self, instance: Instance, prediction: Any, steps: list[_Step]
+        self,
+        instance: Instance,
+        prediction: Any,
+        steps: list[_Step],
+        replay: _Replay | None = None,
     ) -> tuple[Instance, Any]:
         """Predict as :meth:`pass_forward_predict` does, recording each step.
 
-        A nested pipeline records its steps in the same list.
+        A nested pipeline records its steps in the same list. With ``replay``,
+        steps recorded earlier are reused while they match, and the rest is
+        processed as new.
         """
-        # The elements are matched by method, not isinstance: they derive from
-        # a Protocol, which makes isinstance slow on Python 3.11.
         inst = instance
         pred = prediction
         for element in self.elements:
-            nested = getattr(element, "_predict_steps", None)
-            if nested is not None:
-                inst, pred = nested(inst, pred, steps)
-            else:
+            if _kind(element) is _NESTED:
+                inst, pred = element._predict_steps(inst, pred, steps, replay)  # type: ignore[attr-defined]
+                continue
+            step = None if replay is None else replay.next_for(element)
+            if step is None:
                 inst, pred = element.pass_forward_predict(inst, pred)
-                steps.append(_Step(element, inst, pred))
+                step = _Step(element, inst, pred)
+            else:
+                inst, pred = step.instance, step.prediction
+            steps.append(step)
         return inst, pred
 
     def _train_steps(self, instance: Instance, replay: _Replay) -> Instance:
@@ -668,38 +737,58 @@ class BasePipeline(PipelineElement):
         """
         inst = instance
         for element in self.elements:
-            nested = getattr(element, "_train_steps", None)
-            if nested is not None:
-                inst = nested(inst, replay)
+            kind = _kind(element)
+            if kind is _NESTED:
+                inst = element._train_steps(inst, replay)  # type: ignore[attr-defined]
                 continue
             step = replay.next_for(element)
-            train_recorded = getattr(element, "_train_recorded", None)
-            if step is None or train_recorded is None:
+            if step is None or kind is _CUSTOM:
                 inst = element.pass_forward(inst)
                 if step is not None:
                     # A custom element: what it returns replaces the record.
                     replay.stop()
                 continue
-            train_recorded(inst)
+            element._train_recorded(inst)  # type: ignore[attr-defined]
             inst = step.instance
         return inst
 
     def _entry(self, instance: Instance) -> tuple[_Entry, bool]:
         """Return the work done to predict for an instance, doing it if needed.
 
-        Also returns whether the work was done just now.
+        Also returns whether the learner's prediction was made just now. If a
+        pipeline changed while the instance waited, the steps that still
+        match are kept and the rest is done again.
         """
         key = _key(instance)
         entry = self._pending.get(key)
-        if entry is not None:
+        if entry is not None and entry.changes == BasePipeline._changes:
             return entry, False
         steps: list[_Step] = []
-        _inst, pred = self._predict_steps(instance, None, steps)
-        entry = _Entry(instance, pred, steps, _prediction_source(steps))
+        if entry is None:
+            _inst, pred = self._predict_steps(instance, None, steps)
+        else:
+            # A pipeline changed while the instance waited. Reuse the steps
+            # that still match and process the rest as new.
+            instance = entry.instance
+            _inst, pred = self._predict_steps(
+                instance, None, steps, _Replay(entry.steps)
+            )
+        source = _prediction_source(steps)
+        if entry is None:
+            new = True
+        else:
+            # New if the learner's step was just redone, so it is not asked twice.
+            reused = 0
+            for step, old in zip(steps, entry.steps):
+                if step is not old:
+                    break
+                reused += 1
+            new = source is not None and source >= reused
+        entry = _Entry(instance, pred, steps, source, BasePipeline._changes)
         self._pending[key] = entry
         while len(self._pending) > self.max_pending:
             self._pending.popitem(last=False)
-        return entry, True
+        return entry, new
 
     def _predict(self, instance: Instance) -> Any:
         """Return the prediction for an instance, asking the learner again if needed.
@@ -744,20 +833,6 @@ class BasePipeline(PipelineElement):
             return None
 
 
-def _is_plain_pipeline(element: Any) -> bool:
-    """Return whether ``element`` is a pipeline that passes instances as usual.
-
-    A subclass that changes how instances pass through is treated as a custom
-    element, so its own methods are called.
-    """
-    cls = type(element)
-    return (
-        isinstance(element, BasePipeline)
-        and cls.pass_forward is BasePipeline.pass_forward
-        and cls.pass_forward_predict is BasePipeline.pass_forward_predict
-    )
-
-
 class ClassifierPipeline(BasePipeline, Classifier):
     """
     Classifier pipeline that (in addition to the functionality of BasePipeline) also acts as a classifier.
@@ -777,7 +852,7 @@ class ClassifierPipeline(BasePipeline, Classifier):
 
         If the pipeline predicted for this instance, the learners train on
         the instances they predicted for, and transformers do not transform it
-        again. See :class:`BasePipeline`.
+        again, except after a custom element. See :class:`BasePipeline`.
 
         :param instance: Labeled instance to train on.
         :returns: This pipeline.
@@ -801,7 +876,9 @@ class ClassifierPipeline(BasePipeline, Classifier):
 
         Calling both :meth:`predict` and this method for the same instance
         processes it once, so each transformer and drift detector sees it once.
-        See :class:`BasePipeline`.
+        The last classifier is asked each time. If a custom element comes after
+        it, the result can differ from :meth:`predict`. See
+        :class:`BasePipeline`.
 
         :param instance: Instance to classify.
         :returns: One probability per class.
@@ -833,7 +910,7 @@ class RegressorPipeline(BasePipeline, Regressor):
 
         If the pipeline predicted for this instance, the learners train on
         the instances they predicted for, and transformers do not transform it
-        again. See :class:`BasePipeline`.
+        again, except after a custom element. See :class:`BasePipeline`.
 
         :param instance: Regression instance to train on.
         :returns: This pipeline.

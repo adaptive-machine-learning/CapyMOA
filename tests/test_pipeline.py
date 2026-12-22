@@ -935,6 +935,145 @@ def test_predictions_for_a_waiting_instance_follow_the_learner(elec):
     assert monitor.calls == 1
 
 
+class _AugmentBeforeTransforming(TransformerPipelineElement):
+    """A subclass that adds 100 before the wrapped transformer, when training."""
+
+    def pass_forward(self, instance):
+        moved = LabeledInstance.from_array(
+            instance.schema, instance.x + 100, instance.y_index
+        )
+        return super().pass_forward(moved)
+
+
+def test_a_subclass_of_a_built_in_element_keeps_its_override(elec):
+    schema = elec.get_schema()
+    classifier = _RecordingClassifier(schema)
+    pipeline = ClassifierPipeline(
+        [_AugmentBeforeTransforming(_Shift(schema, 1))]
+    ).add_classifier(classifier)
+    unpredicted, predicted = elec.next_instance(), elec.next_instance()
+    pipeline.train(unpredicted)
+    pipeline.predict(predicted)
+    pipeline.train(predicted)
+    # With or without a prediction first, the override ran.
+    assert classifier.trained == [
+        tuple(unpredicted.x + 101),
+        tuple(predicted.x + 101),
+    ]
+
+
+class _ShiftingPipeline(BasePipeline):
+    """A subclass of BasePipeline that adds 100 before its elements."""
+
+    def pass_forward(self, instance):
+        return super().pass_forward(self._moved(instance))
+
+    def pass_forward_predict(self, instance, prediction=None):
+        return super().pass_forward_predict(self._moved(instance), prediction)
+
+    @staticmethod
+    def _moved(instance):
+        return LabeledInstance.from_array(
+            instance.schema, instance.x + 100, instance.y_index
+        )
+
+
+def test_a_subclass_of_base_pipeline_keeps_its_override(elec):
+    schema = elec.get_schema()
+    classifier = _RecordingClassifier(schema)
+    inner = _ShiftingPipeline().add_transformer(_Shift(schema, 1))
+    pipeline = ClassifierPipeline([inner]).add_classifier(classifier)
+    instance = elec.next_instance()
+    pipeline.predict(instance)
+    pipeline.predict_proba(instance)
+    pipeline.train(instance)
+    assert classifier.seen == [tuple(instance.x + 101)] * 2
+    assert classifier.trained == [tuple(instance.x + 101)]
+
+
+def test_predicting_again_uses_a_step_added_to_a_nested_pipeline(elec):
+    schema = elec.get_schema()
+    inner = BasePipeline().add_transformer(_Shift(schema, 1))
+    classifier = _RecordingClassifier(schema)
+    pipeline = ClassifierPipeline([inner]).add_classifier(classifier)
+    instance = elec.next_instance()
+    pipeline.predict(instance)
+    added = _Shift(schema, 100)
+    inner.add_transformer(added)
+    pipeline.predict(instance)
+    pipeline.predict_proba(instance)
+    pipeline.train(instance)
+    # The added step transformed the waiting instance once, and every call
+    # after it was added used it.
+    assert added.calls == 1
+    assert classifier.seen[1:] == [tuple(instance.x + 101)] * 2
+    assert classifier.trained == [tuple(instance.x + 101)]
+
+
+def test_a_classifier_added_to_an_empty_nested_pipeline_answers_for_waiting_instances(
+    elec,
+):
+    schema = elec.get_schema()
+    inner = BasePipeline()
+    pipeline = ClassifierPipeline([inner])
+    instance = elec.next_instance()
+    assert pipeline.predict(instance) is None
+    inner.add_pipeline_element(ClassifierPipelineElement(_RecordingClassifier(schema)))
+    assert pipeline.predict(instance) == 0
+    np.testing.assert_array_equal(pipeline.predict_proba(instance), [1, 0])
+
+
+class _PassThrough:
+    """A custom element that changes nothing."""
+
+    def __init__(self, schema):
+        self.schema = schema
+
+    def pass_forward_predict(self, instance, prediction=None):
+        return instance, prediction
+
+    def pass_forward(self, instance):
+        return instance
+
+    def get_schema(self):
+        return self.schema
+
+    def get_input_schema(self):
+        return self.schema
+
+
+def test_after_a_custom_element_after_the_learner_only_predict_keeps_its_answer(elec):
+    """Documented exception: predict and predict_proba can disagree."""
+    schema = elec.get_schema()
+    pipeline = (
+        ClassifierPipeline()
+        .add_classifier(_RecordingClassifier(schema))
+        .add_pipeline_element(_PassThrough(schema))
+    )
+    waiting = elec.next_instance()
+    assert pipeline.predict(waiting) == 0
+    pipeline.train(LabeledInstance.from_array(schema, elec.next_instance().x, 1))
+    assert pipeline.predict(waiting) == 0
+    np.testing.assert_array_equal(pipeline.predict_proba(waiting), [0, 1])
+
+
+def test_steps_after_a_custom_element_see_a_predicted_instance_again(elec):
+    """Documented exception: after a custom element, training starts over."""
+    schema = elec.get_schema()
+    recorder = _RecordingTransformer(schema)
+    pipeline = (
+        ClassifierPipeline()
+        .add_pipeline_element(_PassThrough(schema))
+        .add_transformer(recorder)
+        .add_classifier(_RecordingClassifier(schema))
+    )
+    instance = elec.next_instance()
+    pipeline.predict(instance)
+    pipeline.train(instance)
+    assert len(recorder.transformed) == 2
+    assert len(recorder.trained) == 1
+
+
 def test_max_pending_must_not_be_negative():
     with pytest.raises(ValueError, match="max_pending"):
         ClassifierPipeline(max_pending=-1)
