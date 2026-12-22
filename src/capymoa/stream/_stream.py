@@ -524,6 +524,24 @@ class ARFFStream(MOAStream[_AnyInstance]):
         super().__init__(moa_stream=moa_stream, CLI=CLI)
 
 
+def _check_label_indexes(labels: np.ndarray) -> None:
+    """Raise a ``ValueError`` if the class labels are not indexes from 0.
+
+    :param labels: The different labels in the data, without ``NaN``. -1 is a
+        missing label.
+    """
+    last = len(labels) - 1
+    wrong = [label for label in labels.tolist() if not -1 <= int(label) <= last]
+    if wrong:
+        raise ValueError(
+            f"NumpyStream uses class labels as indexes. With {len(labels)} different "
+            f"labels they must be from 0 to {last}, but got {wrong[0]}. Before "
+            "CapyMOA 0.16 this was not checked, and the instances had a wrong class "
+            "index. If no label is missing, `y = np.unique(y, return_inverse=True)[1]` "
+            "converts the labels. For regression, use target_type='numeric'."
+        )
+
+
 class NumpyStream(Stream[_AnyInstance]):
     """A datastream originating from a numpy array.
 
@@ -563,11 +581,14 @@ class NumpyStream(Stream[_AnyInstance]):
         """Construct a NumpyStream object from a numpy array.
 
         :param X: Numpy array of shape (n_samples, n_features) with the feature values
-        :param y: Numpy array of shape (n_samples,) with the target values
+        :param y: Numpy array of shape (n_samples,) with the target values. Class
+            labels are used as indexes, so they must go from 0 to the number of
+            classes minus 1. -1 or NaN is a missing label.
         :param dataset_name: The name to give to the datastream, defaults to "No_Name"
         :param feature_names: The names given to the features, defaults to None
         :param target_name: The name given to target values, defaults to None
         :param target_type: 'categorical' or 'numeric' target, defaults to None
+        :raises ValueError: If the target is categorical and a label is out of range.
         """
 
         features = []
@@ -582,7 +603,10 @@ class NumpyStream(Stream[_AnyInstance]):
 
         categories: dict[str, Sequence[str]] = {}
         if target_type == "categorical":
-            n_classes = np.sum(~np.isnan(np.unique(y, equal_nan=True)))
+            labels = np.unique(y)
+            labels = labels[~np.isnan(labels)]
+            n_classes = len(labels)
+            _check_label_indexes(labels)
             categories[target_name] = [str(i) for i in range(n_classes)]
 
         self.schema = Schema.from_custom(

@@ -5,6 +5,22 @@ This page covers breaking changes that need code edits. For all other changes,
 see the `GitHub changelog
 <https://github.com/adaptive-machine-learning/CapyMOA/releases>`__.
 
+v0.16 Instances Are Checked Against Their Schema
+------------------------------------------------
+
+Before, an instance that did not fit its schema was accepted and could give wrong
+results. Now it raises a ``ValueError`` that says what is wrong:
+
+* **Class labels in** :class:`~capymoa.stream.NumpyStream` must go from 0 to the
+  number of classes minus 1. Labels such as 1 and 2 used to be read as the wrong
+  class. If no label is missing, convert them with
+  ``y = np.unique(y, return_inverse=True)[1]``.
+* **Arrays** given to ``from_array`` must have one value for each feature, and the
+  class index must be in the schema.
+* **CSV rows** must have one value for each column. An unknown nominal value or
+  class label is an error, and is no longer added to the schema. In a nominal
+  column, an empty cell or ``NA`` is now a missing value, like ``?``.
+
 v0.16 Migrating to Results Dicts
 --------------------------------
 
