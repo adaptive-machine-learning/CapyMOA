@@ -103,6 +103,8 @@ class Instance:
         :param schema: A schema that describes the datastream the instance belongs to.
         :param instance: A vector of features (float values) or a Java instance.
         :raises TypeError: If the given instance type is of an unsupported type.
+        :raises ValueError: If the feature vector does not have one value for each
+            feature in the schema.
         """
         self._schema: Schema = schema
         self._java_instance: InstanceExample | None = None
@@ -111,6 +113,9 @@ class Instance:
         if isinstance(instance, InstanceExample):
             self._java_instance = instance
         elif isinstance(instance, np.ndarray):
+            # Compare inline: this runs for every instance made from an array.
+            if instance.shape != (schema._num_features,):
+                schema._check_features(instance)
             self._x = instance.astype(np.double)
         else:
             raise TypeError(f"Given instance type unsupported: {type(instance)}")
@@ -143,7 +148,10 @@ class Instance:
         )
 
         :param schema: A schema that describes the datastream the instance belongs to.
-        :param instance: A vector (:class:`numpy.ndarray`) of features (float values
+        :param instance: A vector (:class:`numpy.ndarray`) of features (float values).
+            The values of nominal features are not checked.
+        :raises ValueError: If the vector does not have one value for each feature
+            in the schema.
         :return: A new :class:`Instance` object
         """
         return cls(schema, instance)
@@ -151,6 +159,10 @@ class Instance:
     @classmethod
     def from_csv_row(cls, schema: "Schema", row: Sequence[str]) -> "Instance":
         """Create an instance from a CSV row.
+
+        A nominal value is either one of the values declared in the schema or a
+        number used as the index of a value. ``?`` is a missing value. An error
+        does not change the schema.
 
         >>> from capymoa.stream import Schema
         >>> from capymoa.core import Instance
@@ -172,15 +184,23 @@ class Instance:
 
         :param schema: A schema providing the structure of each row. Like the header of the CSV.
         :param row: A sequence of strings representing a CSV row.
-        :raises ValueError: If an attribute type is unsupported.
+        :raises ValueError: If the row has the wrong number of values, a numeric or
+            nominal value is not valid, or an attribute type is unsupported.
         :return: A new :class:`Instance` object.
         """
         header: InstancesHeader = schema.get_moa_header()
 
-        instance = DenseInstance(header.numAttributes())
+        num_values = header.numAttributes()
+        if len(row) != num_values:
+            raise ValueError(
+                f"Expected {num_values} values in the CSV row (features and target), "
+                f"got {len(row)}."
+            )
+
+        instance = DenseInstance(num_values)
         instance.setDataset(header)
 
-        for attr_idx, value in zip(range(header.numAttributes()), row, strict=True):
+        for attr_idx, value in enumerate(row):
             attr = header.attribute(attr_idx)
 
             if value == "?":
@@ -193,20 +213,26 @@ class Instance:
                     raise ValueError(
                         f"Expected numeric value for attribute '{attr.name()}', got '{value}'."
                     ) from e
-            elif attr.isNominal() and value.isdigit():
-                try:
-                    instance.setValue(attr_idx, int(value))
-                except ValueError as e:
-                    raise ValueError(
-                        f"Expected nominal index for attribute '{attr.name()}', got '{value}'."
-                    ) from e
             elif attr.isNominal():
-                try:
-                    instance.setValue(attr_idx, attr.indexOfValue(value))
-                except ValueError as e:
+                indexes = schema._get_nominal_indexes(attr_idx)
+                index = indexes.get(value)
+                if value.isdecimal():
+                    # A number is used as the index. A number that is out of
+                    # range but is also a declared value is let through, because
+                    # some built-in CSV files have class labels that start at 1.
+                    # ``stream_from_file`` declares "2" as "2.0" when the column
+                    # has a missing value.
+                    declared = index is not None or f"{value}.0" in indexes
+                    if int(value) < len(indexes) or declared:
+                        index = int(value)
+                if index is None:
+                    valid = ", ".join(repr(v) for v in indexes)
                     raise ValueError(
-                        f"Expected nominal value for attribute '{attr.name()}', got '{value}'."
-                    ) from e
+                        f"Unknown value {value!r} for attribute '{attr.name()}'. "
+                        f"Expected '?', one of {valid}, "
+                        f"or an index from 0 to {len(indexes) - 1}."
+                    )
+                instance.setValue(attr_idx, index)
             else:
                 raise ValueError(
                     f"Unsupported attribute type for attribute '{attr.name()}'."
@@ -346,10 +372,23 @@ class LabeledInstance(Instance):
         >>> instance.java_instance.toString()
         '0.1,0.2,yes,'
 
+        :param schema: A schema describing the datastream the instance belongs to.
+        :param x: A vector of features :class:`numpy.ndarray` containing float values.
+        :param y_index: The index of the class label. -1 or NaN is a missing label.
+        :raises ValueError: If the vector does not have one value for each feature
+            in the schema, or ``y_index`` is not a class of the schema.
+        :return: A new :class:`LabeledInstance` object.
         """
         if np.isnan(y_index):
             y_index = -1
-        return cls(schema, (x, int(y_index)))
+        y_index = int(y_index)
+        labels = schema._label_values  # None for regression
+        if labels is not None and not -1 <= y_index < len(labels):
+            raise ValueError(
+                f"Expected a class index from 0 to {len(labels) - 1}, "
+                f"or -1 for a missing label, got {y_index}."
+            )
+        return cls(schema, (x, y_index))
 
     @property
     def y_label(self) -> Label:
@@ -458,6 +497,8 @@ class RegressionInstance(Instance):
         :param schema: A schema describing the datastream the instance belongs to.
         :param x: A vector of features :class:`numpy.ndarray` containing float values.
         :param y_value: A float value representing the target value or dependent variable.
+        :raises ValueError: If the vector does not have one value for each feature
+            in the schema.
         :return: A new :class:`RegressionInstance` object.
         """
         return cls(schema, (x, y_value))

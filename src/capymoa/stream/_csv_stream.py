@@ -16,6 +16,9 @@ class CSVStream(Stream[_AnyInstance]):
     * The CSV file **must** have a header row with feature names.
     * Integers or strings can specify nominal features.
     * ``?`` represent missing values.
+    * A row that does not fit the schema, such as one with an unknown nominal value,
+      raises a ``ValueError``. The stream reads one row ahead, so the error comes
+      one instance before the bad row.
     * CSV is read line by line, so it can handle large files.
 
     When 'categories' are provided for the target attribute, then the stream returns
@@ -131,6 +134,9 @@ class CSVStream(Stream[_AnyInstance]):
             return self._instance_type.from_csv_row(self.schema, next(self._reader))  # type: ignore
         except StopIteration:
             return None
+        except ValueError as e:
+            e.add_note(f"On line {self._reader.line_num} of the CSV data.")
+            raise
 
     @override
     def get_schema(self) -> Schema:
