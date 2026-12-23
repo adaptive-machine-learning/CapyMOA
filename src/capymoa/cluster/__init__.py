@@ -10,10 +10,12 @@ from ._clustream import Clustream
 from ._clustream_with_kmeans import Clustream_with_kmeans
 from ._clustree import ClusTree
 from ._denstream_with_dbscan import Denstream_with_dbscan
+from ._gng import GNG
 
 # from ._dstream import Dstream
 
 __all__ = [
+    "GNG",
     "ClusTree",
     "Clustream",
     "Clustream_with_kmeans",
