@@ -3,6 +3,7 @@ from itertools import islice
 
 from capymoa.base import Clusterer
 from capymoa.cluster.evaluate import ClusteringEvaluator, ClusterResults
+from capymoa.evaluation._loop import _drift_info
 from capymoa.stream import Stream
 
 
@@ -64,4 +65,5 @@ def evaluate_cluster(
         cpu_time=cpu_time,
         macro=measurements["macro"],
         micro=measurements["micro"],
+        **_drift_info(stream),
     )  # type: ignore[typeddict-item]

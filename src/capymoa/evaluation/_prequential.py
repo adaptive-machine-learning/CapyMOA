@@ -38,7 +38,7 @@ def prequential_evaluation(
     stream: Stream, learner: Clusterer, **kwargs: Any
 ) -> "ClusterResults": ...
 def prequential_evaluation(stream: Stream, learner: Any, **kwargs: Any):
-    """Test-then-train a learner on a stream, whatever its type.
+    """Evaluate a learner on a stream, whatever its type.
 
     Calls the ``evaluate_*`` function of the learner's domain:
     :func:`~capymoa.classifier.evaluate_classifier`,
@@ -46,8 +46,12 @@ def prequential_evaluation(stream: Stream, learner: Any, **kwargs: Any):
     :func:`~capymoa.uncertainty.evaluate_uncertainty`,
     :func:`~capymoa.anomaly.evaluate_anomaly` or
     :func:`~capymoa.cluster.evaluate_cluster`. Keyword arguments go to that
-    function. See it for the parameters and the results. To compare many
-    learners, pass a mapping to the domain function.
+    function. See it for the parameters and the results.
+
+    All of them test then train the learner, except
+    :func:`~capymoa.cluster.evaluate_cluster`, which trains one clusterer and
+    saves snapshots of its clusters. To compare many learners of the other
+    domains, pass a mapping to the domain function.
 
     :raises TypeError: If the learner is not a known type.
     """

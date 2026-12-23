@@ -1,7 +1,7 @@
 from moa.clusterers.clustree import ClusTree as _MOA_ClusTree
 
 from capymoa._utils import build_cli_str_from_mapping_and_locals
-from capymoa.base import MOAClusterer
+from capymoa.base import ClusteringResult, MOAClusterer
 from capymoa.stream import Schema
 
 # import numpy as np
@@ -38,6 +38,17 @@ class ClusTree(MOAClusterer):
 
     def implements_macro_clusters(self) -> bool:
         return False
+
+    def get_micro_clustering_result(self) -> ClusteringResult:
+        # MOA ages the tree when it reads the clusters, which changes later
+        # training. Read a copy, so the learner stays the same.
+        clusters = self.moa_learner.copy().getMicroClusteringResult().getClustering()
+        return ClusteringResult(
+            [list(c.getCenter()[:-1]) for c in clusters],
+            [c.getWeight() for c in clusters],
+            [c.getRadius() for c in clusters],
+            [],
+        )
 
     # def predict(self, X):
     #     clusters = self.get_micro_clustering_result()
