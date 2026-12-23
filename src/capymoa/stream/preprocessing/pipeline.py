@@ -89,6 +89,14 @@ class ClassifierPipelineElement(PipelineElement):
         """
         return instance, self.learner.predict(instance)
 
+    def predict_proba(self, instance: Instance) -> LabelProbabilities:
+        """Return the learner's class probabilities for an instance.
+
+        :param instance: Instance to classify.
+        :returns: One probability per class.
+        """
+        return self.learner.predict_proba(instance)
+
     def get_schema(self) -> Schema | None:
         """Return the schema the wrapped classifier expects; learners do not alter it."""
         return getattr(self.learner, "schema", None)
@@ -457,6 +465,29 @@ class BasePipeline(PipelineElement):
             inst, pred = element.pass_forward_predict(inst, pred)
         return inst, pred
 
+    def _predict_proba_steps(
+        self, instance: Instance, proba: LabelProbabilities | None
+    ) -> tuple[Instance, LabelProbabilities | None]:
+        """Pass an instance through once, asking each classifier for probabilities.
+
+        Nested pipelines are entered and drift detectors are skipped. Every
+        other element, including a custom one, gets ``pass_forward_predict``
+        with no prediction, and the instance it returns moves on. Returns the
+        instance and the last classifier's probabilities, or ``proba`` if
+        there is no classifier.
+        """
+        inst = instance
+        for element in self.elements:
+            if isinstance(element, ClassifierPipelineElement):
+                proba = element.predict_proba(inst)
+            elif isinstance(element, DriftDetectorPipelineElement):
+                continue
+            elif _is_plain_pipeline(element):
+                inst, proba = element._predict_proba_steps(inst, proba)
+            else:
+                inst, _pred = element.pass_forward_predict(inst, None)
+        return inst, proba
+
     def __str__(self):
         return " | ".join(str(element) for element in self.elements)
 
@@ -474,6 +505,20 @@ class BasePipeline(PipelineElement):
         except Exception:  # noqa: BLE001
             # A display hook must never raise. None makes Jupyter show plain text.
             return None
+
+
+def _is_plain_pipeline(element: Any) -> bool:
+    """Return whether ``element`` is a pipeline that passes instances as usual.
+
+    A subclass that changes how instances pass through is treated as a custom
+    element, so its own methods are called.
+    """
+    cls = type(element)
+    return (
+        isinstance(element, BasePipeline)
+        and cls.pass_forward is BasePipeline.pass_forward
+        and cls.pass_forward_predict is BasePipeline.pass_forward_predict
+    )
 
 
 class ClassifierPipeline(BasePipeline, Classifier):
@@ -509,8 +554,23 @@ class ClassifierPipeline(BasePipeline, Classifier):
         return pred
 
     def predict_proba(self, instance: Instance) -> LabelProbabilities:
-        # TODO: Discuss how handle this
-        raise NotImplementedError
+        """Return the class probabilities for an instance.
+
+        The instance passes through the pipeline as in :meth:`predict`, and
+        the last classifier in the pipeline gives the probabilities. A custom
+        element gets ``pass_forward_predict`` with no prediction.
+
+        Drift detectors are not updated. Only :meth:`predict` updates them, so
+        calling both for the same instance updates each detector once.
+
+        :param instance: Instance to classify.
+        :returns: One probability per class.
+        :raises ValueError: If the pipeline has no classifier.
+        """
+        _inst, proba = self._predict_proba_steps(instance, None)
+        if proba is None:
+            raise ValueError("This pipeline has no classifier to predict with.")
+        return proba
 
 
 class RegressorPipeline(BasePipeline, Regressor):
