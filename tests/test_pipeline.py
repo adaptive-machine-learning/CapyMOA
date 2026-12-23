@@ -8,6 +8,7 @@ without checking output. See adaptive-machine-learning/backlog#87 and #154.
 import re
 from html.parser import HTMLParser
 
+import numpy as np
 import pytest
 from jpype import JException
 from moa.streams.filters import (
@@ -23,8 +24,10 @@ from moa.streams.filters import (
 )
 
 from capymoa.anomaly import HalfSpaceTrees
-from capymoa.classifier import OnlineBagging, evaluate_classifier
+from capymoa.base import Classifier
+from capymoa.classifier import HoeffdingTree, OnlineBagging, evaluate_classifier
 from capymoa.classifier.evaluate import ClassificationEvaluator
+from capymoa.core import Instance, LabeledInstance, RegressionInstance
 from capymoa.datasets import CovtypeTiny, ElectricityTiny, FriedTiny
 from capymoa.drift.detectors import ADWIN
 from capymoa.regressor import AdaptiveRandomForestRegressor
@@ -35,6 +38,7 @@ from capymoa.stream.preprocessing import (
     DriftDetectorPipelineElement,
     MOATransformer,
     RegressorPipeline,
+    Transformer,
     TransformerPipelineElement,
 )
 
@@ -370,6 +374,709 @@ def test_transformer_pipeline_matches_equivalent_manual_loop():
     results = evaluate_classifier(stream_b, pipeline, optimise=False)
 
     assert results["cumulative"]["accuracy"] == pytest.approx(expected)
+
+
+# ------------------------------------------------------------------ predict_proba
+
+
+class _CountingMonitor:
+    """A drift detector input function that counts its calls."""
+
+    def __init__(self):
+        self.calls = 0
+
+    def __call__(self, instance, prediction):
+        self.calls += 1
+        return 0.0
+
+
+def test_predict_proba_matches_the_classifier_on_transformed_instances():
+    """The pipeline gives what its classifier gives on the transformed instance."""
+    stream_a = ElectricityTiny()
+    transformer_a = _normaliser(stream_a.get_schema())
+    learner_a = HoeffdingTree(transformer_a.get_schema())
+    expected = []
+    for _ in range(300):
+        transformed = transformer_a.transform_instance(stream_a.next_instance())
+        expected.append(learner_a.predict_proba(transformed))
+        learner_a.train(transformed)
+
+    stream_b = ElectricityTiny()
+    transformer_b = _normaliser(stream_b.get_schema())
+    pipeline = (
+        ClassifierPipeline()
+        .add_transformer(transformer_b)
+        .add_classifier(HoeffdingTree(transformer_b.get_schema()))
+    )
+    for want in expected:
+        instance = stream_b.next_instance()
+        np.testing.assert_array_equal(pipeline.predict_proba(instance), want)
+        pipeline.train(instance)
+
+
+def test_predict_proba_agrees_with_predict(elec):
+    pipeline = (
+        ClassifierPipeline()
+        .add_transformer(_normaliser(elec.get_schema()))
+        .add_classifier(HoeffdingTree(elec.get_schema()))
+    )
+    for _ in range(300):
+        instance = elec.next_instance()
+        assert pipeline.predict(instance) == int(
+            np.argmax(pipeline.predict_proba(instance))
+        )
+        pipeline.train(instance)
+
+
+def test_predict_and_predict_proba_update_drift_detectors_once(elec):
+    monitor = _CountingMonitor()
+    pipeline = (
+        ClassifierPipeline()
+        .add_classifier(HoeffdingTree(elec.get_schema()))
+        .add_drift_detector(ADWIN(), monitor)
+    )
+    instance = elec.next_instance()
+    pipeline.predict_proba(instance)
+    pipeline.predict(instance)
+    pipeline.predict(instance)
+    assert monitor.calls == 1
+    pipeline.train(instance)
+    assert monitor.calls == 1
+    pipeline.predict(elec.next_instance())
+    assert monitor.calls == 2
+
+
+def test_predict_proba_through_a_nested_preprocessing_pipeline(elec):
+    monitor = _CountingMonitor()
+    preprocessing = (
+        BasePipeline()
+        .add_transformer(_normaliser(elec.get_schema()))
+        .add_drift_detector(ADWIN(), monitor)
+    )
+    nested = (
+        ClassifierPipeline()
+        .add_pipeline_element(preprocessing)
+        .add_classifier(HoeffdingTree(elec.get_schema()))
+    )
+    flat = (
+        ClassifierPipeline()
+        .add_transformer(_normaliser(elec.get_schema()))
+        .add_classifier(HoeffdingTree(elec.get_schema()))
+    )
+    for _ in range(300):
+        instance = elec.next_instance()
+        np.testing.assert_array_equal(
+            nested.predict_proba(instance), flat.predict_proba(instance)
+        )
+        nested.train(instance)
+        flat.train(instance)
+    assert monitor.calls == 300
+
+
+class _CountingShift(Transformer):
+    """Adds its call count to every feature, so a second call shows."""
+
+    def __init__(self, schema):
+        self.schema = schema
+        self.calls = 0
+
+    def transform_instance(self, instance):
+        self.calls += 1
+        return LabeledInstance.from_array(
+            self.schema, instance.x + self.calls, instance.y_index
+        )
+
+    def get_schema(self):
+        return self.schema
+
+    def restart(self):
+        self.calls = 0
+
+
+class _RecordingClassifier(Classifier):
+    """Predicts the last label it trained on, 0 at first, and records features."""
+
+    def __init__(self, schema):
+        super().__init__(schema=schema)
+        self.seen = []
+        self.trained = []
+        self.label = 0
+
+    def train(self, instance):
+        self.trained.append(tuple(instance.x))
+        self.label = instance.y_index
+
+    def predict(self, instance):
+        self.seen.append(tuple(instance.x))
+        return self.label
+
+    def predict_proba(self, instance):
+        self.seen.append(tuple(instance.x))
+        return np.eye(self.schema.get_num_classes())[self.label]
+
+    def __str__(self):
+        return "RecordingClassifier"
+
+
+def test_predict_proba_transforms_once_through_a_nested_classifier_pipeline(elec):
+    schema = elec.get_schema()
+    shift = _CountingShift(schema)
+    inner_classifier = _RecordingClassifier(schema)
+    outer_classifier = _RecordingClassifier(schema)
+    inner = ClassifierPipeline().add_transformer(shift).add_classifier(inner_classifier)
+    pipeline = ClassifierPipeline([inner]).add_classifier(outer_classifier)
+    instance = elec.next_instance()
+    pipeline.predict_proba(instance)
+    assert shift.calls == 1
+    expected = {tuple(instance.x + 1)}
+    assert set(outer_classifier.seen) == set(inner_classifier.seen) == expected
+
+
+def test_predict_proba_finds_a_classifier_inside_a_nested_base_pipeline(elec):
+    pipeline = ClassifierPipeline(
+        [BasePipeline([ClassifierPipelineElement(HoeffdingTree(elec.get_schema()))])]
+    )
+    for _ in range(100):
+        instance = elec.next_instance()
+        assert pipeline.predict(instance) == int(
+            np.argmax(pipeline.predict_proba(instance))
+        )
+        pipeline.train(instance)
+
+
+class _AddToFirstFeature:
+    """A custom element that adds ``amount`` to the first feature when predicting."""
+
+    def __init__(self, schema, amount):
+        self.schema = schema
+        self.amount = amount
+
+    def _shifted(self, instance):
+        x = instance.x.copy()
+        x[0] += self.amount
+        return LabeledInstance.from_array(self.schema, x, instance.y_index)
+
+    def pass_forward(self, instance):
+        return self._shifted(instance)
+
+    def pass_forward_predict(self, instance, prediction=None):
+        return self._shifted(instance), prediction
+
+    def get_schema(self):
+        return self.schema
+
+    def get_input_schema(self):
+        return self.schema
+
+
+class _Identity(Transformer):
+    """Returns every instance unchanged."""
+
+    def __init__(self, schema):
+        self.schema = schema
+
+    def transform_instance(self, instance):
+        return instance
+
+    def get_schema(self):
+        return self.schema
+
+    def restart(self):
+        pass
+
+
+class _ShiftWhenPredicting(TransformerPipelineElement):
+    """A subclass that changes the instance before the wrapped transformer."""
+
+    def pass_forward_predict(self, instance, prediction=None):
+        x = instance.x.copy()
+        x[0] += 100
+        moved = LabeledInstance.from_array(instance.schema, x, instance.y_index)
+        return super().pass_forward_predict(moved, prediction)
+
+
+@pytest.mark.parametrize("subclass", [False, True])
+def test_predict_proba_passes_through_custom_elements(elec, subclass):
+    schema = elec.get_schema()
+    if subclass:
+        step = _ShiftWhenPredicting(_Identity(schema))
+    else:
+        step = _AddToFirstFeature(schema, 100)
+    classifier = _RecordingClassifier(schema)
+    pipeline = ClassifierPipeline([step]).add_classifier(classifier)
+    instance = elec.next_instance()
+    pipeline.predict(instance)
+    pipeline.predict_proba(instance)
+    by_predict, by_proba = classifier.seen
+    assert by_predict[0] == by_proba[0] == instance.x[0] + 100
+
+
+def test_predict_proba_without_a_classifier_raises(elec):
+    pipeline = ClassifierPipeline().add_transformer(_normaliser(elec.get_schema()))
+    with pytest.raises(ValueError, match="no classifier"):
+        pipeline.predict_proba(elec.next_instance())
+
+
+# ------------------------------------------------------------ once per instance
+
+
+def _label(instance):
+    if isinstance(instance, LabeledInstance):
+        return instance.y_index
+    if isinstance(instance, RegressionInstance):
+        return instance.y_value
+    return None
+
+
+class _RecordingTransformer(Transformer):
+    """A transformer that returns its input and records what it is asked to do."""
+
+    def __init__(self, schema):
+        self.schema = schema
+        self.transformed = []
+        self.trained = []
+
+    def transform_instance(self, instance):
+        self.transformed.append(tuple(instance.x))
+        return instance
+
+    def train(self, instance):
+        self.trained.append((tuple(instance.x), _label(instance)))
+
+    def get_schema(self):
+        return self.schema
+
+    def restart(self):
+        pass
+
+
+def test_test_then_train_transforms_each_instance_once(elec):
+    recorder = _RecordingTransformer(elec.get_schema())
+    pipeline = (
+        ClassifierPipeline()
+        .add_transformer(recorder)
+        .add_classifier(HoeffdingTree(elec.get_schema()))
+    )
+    for _ in range(50):
+        instance = elec.next_instance()
+        pipeline.predict(instance)
+        pipeline.predict_proba(instance)
+        pipeline.predict(instance)
+        pipeline.train(instance)
+    assert len(recorder.transformed) == 50
+    assert len(recorder.trained) == 50
+
+
+def test_training_without_predicting_transforms_once(elec):
+    recorder = _RecordingTransformer(elec.get_schema())
+    pipeline = (
+        ClassifierPipeline()
+        .add_transformer(recorder)
+        .add_classifier(HoeffdingTree(elec.get_schema()))
+    )
+    for _ in range(50):
+        pipeline.train(elec.next_instance())
+    assert len(recorder.transformed) == 50
+    assert len(recorder.trained) == 50
+
+
+def test_a_label_on_a_new_object_reuses_the_work_done_to_predict(elec):
+    """The label arrives later, on a different object with the same features."""
+    schema = elec.get_schema()
+    first = _RecordingTransformer(schema)
+    second = _RecordingTransformer(schema)
+    pipeline = (
+        ClassifierPipeline()
+        .add_transformer(first)
+        .add_transformer(second)
+        .add_classifier(HoeffdingTree(schema))
+    )
+    instance = elec.next_instance()
+    pipeline.predict(Instance.from_array(schema, instance.x))
+    pipeline.train(LabeledInstance.from_array(schema, instance.x, instance.y_index))
+
+    x = tuple(instance.x)
+    assert first.transformed == [x]
+    assert second.transformed == [x]
+    # The second transformer got the stored, unlabeled instance, labeled now.
+    assert first.trained == [(x, instance.y_index)]
+    assert second.trained == [(x, instance.y_index)]
+
+
+def test_delayed_labels_match_a_manual_loop():
+    """Predict for a batch, then train on it, with the labels on new objects.
+
+    The filter must transform each instance once, when the pipeline predicts,
+    and the learner must train on that transformed instance.
+    """
+    batch_size = 10
+    stream_a = ElectricityTiny()
+    transformer_a = _normaliser(stream_a.get_schema())
+    learner_a = HoeffdingTree(transformer_a.get_schema())
+    expected = []
+    while stream_a.has_more_instances():
+        batch = [stream_a.next_instance() for _ in range(batch_size)]
+        transformed = [transformer_a.transform_instance(inst) for inst in batch]
+        expected.extend(learner_a.predict(inst) for inst in transformed)
+        for inst in transformed:
+            learner_a.train(inst)
+
+    stream_b = ElectricityTiny()
+    schema = stream_b.get_schema()
+    transformer_b = _normaliser(schema)
+    pipeline = (
+        ClassifierPipeline()
+        .add_transformer(transformer_b)
+        .add_classifier(HoeffdingTree(transformer_b.get_schema()))
+    )
+    predicted = []
+    while stream_b.has_more_instances():
+        batch = [stream_b.next_instance() for _ in range(batch_size)]
+        predicted.extend(
+            pipeline.predict(Instance.from_array(schema, inst.x)) for inst in batch
+        )
+        for inst in batch:
+            pipeline.train(LabeledInstance.from_array(schema, inst.x, inst.y_index))
+
+    assert predicted == expected
+
+
+def test_a_regressor_pipeline_reuses_the_work_done_to_predict():
+    stream = FriedTiny()
+    schema = stream.get_schema()
+    first = _RecordingTransformer(schema)
+    second = _RecordingTransformer(schema)
+    pipeline = (
+        RegressorPipeline()
+        .add_transformer(first)
+        .add_transformer(second)
+        .add_regressor(AdaptiveRandomForestRegressor(schema))
+    )
+    instance = stream.next_instance()
+    pipeline.predict(Instance.from_array(schema, instance.x))
+    pipeline.train(RegressionInstance.from_array(schema, instance.x, instance.y_value))
+
+    x = tuple(instance.x)
+    assert second.transformed == [x]
+    assert second.trained == [(x, instance.y_value)]
+
+
+def test_a_nested_pipeline_transforms_each_instance_once(elec):
+    recorder = _RecordingTransformer(elec.get_schema())
+    pipeline = (
+        ClassifierPipeline()
+        .add_pipeline_element(BasePipeline().add_transformer(recorder))
+        .add_classifier(HoeffdingTree(elec.get_schema()))
+    )
+    for _ in range(20):
+        instance = elec.next_instance()
+        pipeline.predict(instance)
+        pipeline.train(instance)
+    assert len(recorder.transformed) == 20
+    assert len(recorder.trained) == 20
+
+
+def test_the_oldest_waiting_instance_is_forgotten_beyond_max_pending(elec):
+    recorder = _RecordingTransformer(elec.get_schema())
+    pipeline = ClassifierPipeline(max_pending=2).add_transformer(recorder)
+    a, b, c = (elec.next_instance() for _ in range(3))
+    for instance in (a, b, c):
+        pipeline.predict(instance)
+    for instance in (a, b, c):
+        pipeline.train(instance)
+    # a was forgotten when c arrived, so it is processed again as new.
+    assert recorder.transformed == [tuple(i.x) for i in (a, b, c, a)]
+
+
+def test_adding_an_element_forgets_waiting_instances(elec):
+    recorder = _RecordingTransformer(elec.get_schema())
+    pipeline = ClassifierPipeline().add_transformer(recorder)
+    instance = elec.next_instance()
+    pipeline.predict(instance)
+    pipeline.add_classifier(HoeffdingTree(elec.get_schema()))
+    pipeline.train(instance)
+    assert len(recorder.transformed) == 2
+
+
+class _Shift(Transformer):
+    """Adds a constant to every feature."""
+
+    def __init__(self, schema, amount):
+        self.schema = schema
+        self.amount = amount
+        self.calls = 0
+
+    def transform_instance(self, instance):
+        self.calls += 1
+        return LabeledInstance.from_array(
+            self.schema, instance.x + self.amount, instance.y_index
+        )
+
+    def get_schema(self):
+        return self.schema
+
+    def restart(self):
+        pass
+
+
+def test_a_step_added_to_a_nested_pipeline_while_waiting_is_not_skipped(elec):
+    schema = elec.get_schema()
+    inner = BasePipeline().add_transformer(_Shift(schema, 10))
+    classifier = _RecordingClassifier(schema)
+    pipeline = ClassifierPipeline([inner]).add_classifier(classifier)
+    instance = elec.next_instance()
+    pipeline.predict(instance)
+    added = _Shift(schema, 100)
+    inner.add_transformer(added)
+    pipeline.train(instance)
+    assert added.calls == 1
+    assert classifier.trained == [tuple(instance.x + 110)]
+
+
+def test_a_feature_changing_step_added_while_waiting_is_not_skipped(elec):
+    schema = elec.get_schema()
+    inner = BasePipeline().add_transformer(_Shift(schema, 10))
+    classifier = _RecordingClassifier(schema)
+    pipeline = ClassifierPipeline([inner]).add_classifier(classifier)
+    instance = elec.next_instance()
+    pipeline.predict(instance)
+    inner.add_transformer(_hasher(schema, 3))
+    pipeline.train(instance)
+    # The hashing filter ran, so the classifier trained on 3 features, not 6.
+    assert len(classifier.trained) == 1
+    assert len(classifier.trained[0]) == 3
+
+
+def test_a_step_added_to_the_last_nested_pipeline_while_waiting_runs(elec):
+    schema = elec.get_schema()
+    last = BasePipeline()
+    pipeline = (
+        ClassifierPipeline()
+        .add_classifier(_RecordingClassifier(schema))
+        .add_pipeline_element(last)
+    )
+    instance = elec.next_instance()
+    pipeline.predict(instance)
+    added = _RecordingTransformer(schema)
+    last.add_transformer(added)
+    pipeline.train(instance)
+    assert len(added.transformed) == 1
+    assert len(added.trained) == 1
+
+
+class _AugmentWhenTraining:
+    """A custom element that changes instances only when the pipeline trains."""
+
+    def __init__(self, schema):
+        self.schema = schema
+
+    def pass_forward_predict(self, instance, prediction=None):
+        return instance, prediction
+
+    def pass_forward(self, instance):
+        return LabeledInstance.from_array(
+            self.schema, instance.x + 100, instance.y_index
+        )
+
+    def get_schema(self):
+        return self.schema
+
+    def get_input_schema(self):
+        return self.schema
+
+    def __str__(self):
+        return "AugmentWhenTraining"
+
+
+def test_a_custom_element_keeps_what_it_returns_when_training(elec):
+    schema = elec.get_schema()
+    classifier = _RecordingClassifier(schema)
+    recorder = _RecordingTransformer(schema)
+    pipeline = (
+        ClassifierPipeline()
+        .add_pipeline_element(_AugmentWhenTraining(schema))
+        .add_transformer(recorder)
+        .add_classifier(classifier)
+    )
+    predicted, unpredicted = elec.next_instance(), elec.next_instance()
+    pipeline.predict(predicted)
+    pipeline.train(predicted)
+    pipeline.train(unpredicted)
+    # With or without a prediction first, the classifier gets what the custom
+    # element returned, and the transformer after it sees that too.
+    assert classifier.trained == [
+        tuple(predicted.x + 100),
+        tuple(unpredicted.x + 100),
+    ]
+    assert recorder.trained == [
+        (tuple(predicted.x + 100), predicted.y_index),
+        (tuple(unpredicted.x + 100), unpredicted.y_index),
+    ]
+
+
+def test_predictions_for_a_waiting_instance_follow_the_learner(elec):
+    """predict and predict_proba agree while the learner trains on others."""
+    schema = elec.get_schema()
+    monitor = _CountingMonitor()
+    pipeline = (
+        ClassifierPipeline()
+        .add_classifier(_RecordingClassifier(schema))
+        .add_drift_detector(ADWIN(), monitor)
+    )
+    waiting = elec.next_instance()
+    assert pipeline.predict(waiting) == 0
+    np.testing.assert_array_equal(pipeline.predict_proba(waiting), [1, 0])
+
+    pipeline.train(LabeledInstance.from_array(schema, elec.next_instance().x, 1))
+    assert pipeline.predict(waiting) == 1
+    np.testing.assert_array_equal(pipeline.predict_proba(waiting), [0, 1])
+    # The detector saw the waiting instance once. Training without a
+    # prediction does not update it.
+    assert monitor.calls == 1
+
+
+class _AugmentBeforeTransforming(TransformerPipelineElement):
+    """A subclass that adds 100 before the wrapped transformer, when training."""
+
+    def pass_forward(self, instance):
+        moved = LabeledInstance.from_array(
+            instance.schema, instance.x + 100, instance.y_index
+        )
+        return super().pass_forward(moved)
+
+
+def test_a_subclass_of_a_built_in_element_keeps_its_override(elec):
+    schema = elec.get_schema()
+    classifier = _RecordingClassifier(schema)
+    pipeline = ClassifierPipeline(
+        [_AugmentBeforeTransforming(_Shift(schema, 1))]
+    ).add_classifier(classifier)
+    unpredicted, predicted = elec.next_instance(), elec.next_instance()
+    pipeline.train(unpredicted)
+    pipeline.predict(predicted)
+    pipeline.train(predicted)
+    # With or without a prediction first, the override ran.
+    assert classifier.trained == [
+        tuple(unpredicted.x + 101),
+        tuple(predicted.x + 101),
+    ]
+
+
+class _ShiftingPipeline(BasePipeline):
+    """A subclass of BasePipeline that adds 100 before its elements."""
+
+    def pass_forward(self, instance):
+        return super().pass_forward(self._moved(instance))
+
+    def pass_forward_predict(self, instance, prediction=None):
+        return super().pass_forward_predict(self._moved(instance), prediction)
+
+    @staticmethod
+    def _moved(instance):
+        return LabeledInstance.from_array(
+            instance.schema, instance.x + 100, instance.y_index
+        )
+
+
+def test_a_subclass_of_base_pipeline_keeps_its_override(elec):
+    schema = elec.get_schema()
+    classifier = _RecordingClassifier(schema)
+    inner = _ShiftingPipeline().add_transformer(_Shift(schema, 1))
+    pipeline = ClassifierPipeline([inner]).add_classifier(classifier)
+    instance = elec.next_instance()
+    pipeline.predict(instance)
+    pipeline.predict_proba(instance)
+    pipeline.train(instance)
+    assert classifier.seen == [tuple(instance.x + 101)] * 2
+    assert classifier.trained == [tuple(instance.x + 101)]
+
+
+def test_predicting_again_uses_a_step_added_to_a_nested_pipeline(elec):
+    schema = elec.get_schema()
+    inner = BasePipeline().add_transformer(_Shift(schema, 1))
+    classifier = _RecordingClassifier(schema)
+    pipeline = ClassifierPipeline([inner]).add_classifier(classifier)
+    instance = elec.next_instance()
+    pipeline.predict(instance)
+    added = _Shift(schema, 100)
+    inner.add_transformer(added)
+    pipeline.predict(instance)
+    pipeline.predict_proba(instance)
+    pipeline.train(instance)
+    # The added step transformed the waiting instance once, and every call
+    # after it was added used it.
+    assert added.calls == 1
+    assert classifier.seen[1:] == [tuple(instance.x + 101)] * 2
+    assert classifier.trained == [tuple(instance.x + 101)]
+
+
+def test_a_classifier_added_to_an_empty_nested_pipeline_answers_for_waiting_instances(
+    elec,
+):
+    schema = elec.get_schema()
+    inner = BasePipeline()
+    pipeline = ClassifierPipeline([inner])
+    instance = elec.next_instance()
+    assert pipeline.predict(instance) is None
+    inner.add_pipeline_element(ClassifierPipelineElement(_RecordingClassifier(schema)))
+    assert pipeline.predict(instance) == 0
+    np.testing.assert_array_equal(pipeline.predict_proba(instance), [1, 0])
+
+
+class _PassThrough:
+    """A custom element that changes nothing."""
+
+    def __init__(self, schema):
+        self.schema = schema
+
+    def pass_forward_predict(self, instance, prediction=None):
+        return instance, prediction
+
+    def pass_forward(self, instance):
+        return instance
+
+    def get_schema(self):
+        return self.schema
+
+    def get_input_schema(self):
+        return self.schema
+
+
+def test_after_a_custom_element_after_the_learner_only_predict_keeps_its_answer(elec):
+    """Documented exception: predict and predict_proba can disagree."""
+    schema = elec.get_schema()
+    pipeline = (
+        ClassifierPipeline()
+        .add_classifier(_RecordingClassifier(schema))
+        .add_pipeline_element(_PassThrough(schema))
+    )
+    waiting = elec.next_instance()
+    assert pipeline.predict(waiting) == 0
+    pipeline.train(LabeledInstance.from_array(schema, elec.next_instance().x, 1))
+    assert pipeline.predict(waiting) == 0
+    np.testing.assert_array_equal(pipeline.predict_proba(waiting), [0, 1])
+
+
+def test_steps_after_a_custom_element_see_a_predicted_instance_again(elec):
+    """Documented exception: after a custom element, training starts over."""
+    schema = elec.get_schema()
+    recorder = _RecordingTransformer(schema)
+    pipeline = (
+        ClassifierPipeline()
+        .add_pipeline_element(_PassThrough(schema))
+        .add_transformer(recorder)
+        .add_classifier(_RecordingClassifier(schema))
+    )
+    instance = elec.next_instance()
+    pipeline.predict(instance)
+    pipeline.train(instance)
+    assert len(recorder.transformed) == 2
+    assert len(recorder.trained) == 1
+
+
+def test_max_pending_must_not_be_negative():
+    with pytest.raises(ValueError, match="max_pending"):
+        ClassifierPipeline(max_pending=-1)
 
 
 # ============================================================================
