@@ -6,6 +6,22 @@ import pandas as pd
 from capymoa.stream._csv_stream import CSVStream
 from capymoa.stream._stream import ARFFStream, Stream
 
+_NA_VALUES = ["?", "NA", "NaN"]
+
+
+def _nominal_values(text: pd.Series, parsed: pd.Series) -> list[str]:
+    """Return the different values of a nominal column, as written in the file.
+
+    :param text: The column read as text. :class:`CSVStream` compares this text.
+    :param parsed: The column as pandas reads it. Numbers are sorted by value, so
+        that ``10`` comes after ``2``.
+    """
+    values = pd.DataFrame({"text": text, "parsed": parsed})
+    values = values.dropna().drop_duplicates("text")
+    if pd.api.types.is_numeric_dtype(parsed):
+        return values.sort_values(["parsed", "text"])["text"].tolist()
+    return sorted(values["text"])
+
 
 def stream_from_file(
     path_to_csv_or_arff: str | Path,
@@ -45,6 +61,8 @@ def stream_from_file(
     * Supports only **numeric** and **categorical** attributes.
     * String columns are automatically converted to **categorical** attributes. Convert
       them to numeric beforehand if needed.
+    * A categorical value is its **text** in the file, so ``1`` and ``1.0`` are
+      different values.
     * The whole CSV file is **read into memory**. For very large files, use
       :class:`~capymoa.stream.CSVStream` directly for streaming from disk.
     * **Default Target:** The last column (`class_index=-1`) is assumed to be the target
@@ -83,25 +101,29 @@ def stream_from_file(
         return ARFFStream(path=filename.as_posix(), class_index=class_index)
     elif filename.suffix == ".csv":
         # Read CSV file
-        df = pd.read_csv(filename, na_values=["?", "NA", "NaN"])
-        df.columns = [str(column).strip() for column in df.columns]
-        target = df.columns[class_index]
+        df = pd.read_csv(filename, na_values=_NA_VALUES)
+        columns = [str(column).strip() for column in df.columns]
+        target = columns[class_index]
+
+        # Columns that hold text are categories, and the target can be one too
+        nominal = [
+            i
+            for i, dtype in enumerate(df.dtypes)
+            if (columns[i] == target and target_type == "categorical")
+            or pd.api.types.is_bool_dtype(dtype)
+            or not pd.api.types.is_numeric_dtype(dtype)
+        ]
         categories = {}
-
-        # set target column type
-        if target_type == "categorical":
-            df[target] = df[target].astype("category")
-            categories[target] = list(df[target].cat.categories)
-
-        # convert string columns into categories
-        for col in df.select_dtypes(include=["object"]).columns:
-            df[col] = df[col].astype("category")
-            categories[col] = list(df[col].cat.categories)
-
-        # Remove ? from categories if present
-        for col, cats in categories.items():
-            if "?" in cats:
-                cats.remove("?")
+        if nominal:
+            # Read these columns again as text. Pandas changes some values, such
+            # as "true" to True and "0.10" to 0.1, and CSVStream would not find them.
+            text = pd.read_csv(
+                filename, na_values=_NA_VALUES, usecols=nominal, dtype=str
+            )
+            categories = {
+                columns[i]: _nominal_values(text.iloc[:, position], df.iloc[:, i])
+                for position, i in enumerate(nominal)
+            }
 
         return CSVStream(
             file=filename,

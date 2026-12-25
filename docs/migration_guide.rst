@@ -5,6 +5,32 @@ This page covers breaking changes that need code edits. For all other changes,
 see the `GitHub changelog
 <https://github.com/adaptive-machine-learning/CapyMOA/releases>`__.
 
+v0.16 Instances Are Checked Against Their Schema
+------------------------------------------------
+
+Before, an instance that did not fit its schema was accepted and could give wrong
+results. Now it raises a ``ValueError`` that says what is wrong:
+
+* **Class labels in** :class:`~capymoa.stream.NumpyStream` must go from 0 to the
+  number of classes minus 1. Labels such as 1 and 2 used to be read as the wrong
+  class. If no label is missing, convert them with
+  ``y = np.unique(y, return_inverse=True)[1]``. Labels that are not whole numbers
+  are an error, and the missing label ``-1`` no longer counts as a class.
+* **Arrays** given to ``from_array`` must have one value for each feature, and the
+  class index must be in the schema.
+* **CSV rows** must have one value for each column. An unknown nominal value or
+  class label is an error, and is no longer added to the schema. In a nominal
+  column, an empty cell or ``NA`` is now a missing value, like ``?``.
+* **Numbers in a nominal CSV column** are read as the value with that name. Before,
+  they were always read as an index, so with the classes 1 and 2 the label 1 was
+  read as 2. An index still works if no category is a number. If you use indexes
+  with categories such as ``["10", "20"]`` or ``["1", "0"]``, write the category
+  itself in the file. With ``["10", "20"]`` an index is now an error, but with
+  ``["1", "0"]`` it is read as the category with that name.
+* **Class labels from** :func:`~capymoa.stream.stream_from_file` are the text in
+  the CSV file. Before, the labels 1 and 2 were named ``1.0`` and ``2.0`` if one
+  label was missing.
+
 v0.16 Migrating to Results Dicts
 --------------------------------
 
