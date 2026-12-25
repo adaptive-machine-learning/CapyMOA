@@ -169,14 +169,14 @@ class Instance:
     def from_csv_row(cls, schema: "Schema", row: Sequence[str]) -> "Instance":
         """Create an instance from a CSV row.
 
-        A nominal value is either one of the values declared in the schema or a
-        number used as the index of a value. ``?`` is a missing value. An empty
-        cell, ``NA``, or another marker that pandas reads as missing is also a
-        missing value in a nominal column, unless the schema declares it. An error
-        does not change the schema.
+        A nominal value is one of the values declared in the schema. If none of
+        them is a number, it can also be the index of a value, such as ``0``.
+        ``?`` is a missing value. An empty cell, ``NA``, or another marker that
+        pandas reads as missing is also a missing value in a nominal column, unless
+        the schema declares it. An error does not change the schema.
 
         >>> from capymoa.stream import Schema
-        >>> from capymoa.core import Instance
+        >>> from capymoa.core import Instance, LabeledInstance
         >>> schema = Schema.from_custom(
         ...     ["feature1", "feature2", "target"],
         ...     target="target",
@@ -192,6 +192,18 @@ class Instance:
         )
         >>> instance.x
         array([1., 0.])
+
+        The index ``1`` is the value ``B``, but the class ``1`` is the class with
+        that name:
+
+        >>> schema = Schema.from_custom(
+        ...     ["feature", "target"],
+        ...     target="target",
+        ...     categories={"feature": ["A", "B"], "target": ["1", "2"]},
+        ... )
+        >>> instance = LabeledInstance.from_csv_row(schema, ["1", "1"])
+        >>> instance.x, instance.y_index, instance.y_label
+        (array([1.]), 0, '1')
 
         :param schema: A schema providing the structure of each row. Like the header of the CSV.
         :param row: A sequence of strings representing a CSV row.
@@ -227,22 +239,20 @@ class Instance:
             elif attr.isNominal():
                 indexes = schema._get_nominal_indexes(attr_idx)
                 index = indexes.get(value)
-                # A number is used as the index. A number that is out of range but
-                # is also a declared value is let through, because some built-in
-                # CSV files have class labels that start at 1.
-                if value.isdecimal() and (
-                    int(value) < len(indexes) or index is not None
-                ):
-                    index = int(value)
                 if index is None and value in _MISSING_NOMINAL_VALUES:
                     instance.setMissing(attr_idx)
                     continue
                 if index is None:
-                    valid = ", ".join(repr(v) for v in indexes)
+                    values = [str(v) for v in attr.getAttributeValues()]
+                    valid = ", ".join(repr(v) for v in values)
+                    if len(indexes) > len(values):
+                        last = len(values) - 1
+                        expected = f"'?', one of {valid}, or an index from 0 to {last}"
+                    else:
+                        expected = f"'?' or one of {valid}"
                     raise ValueError(
                         f"Unknown value {value!r} for attribute '{attr.name()}'. "
-                        f"Expected '?', one of {valid}, "
-                        f"or an index from 0 to {len(indexes) - 1}."
+                        f"Expected {expected}."
                     )
                 instance.setValue(attr_idx, index)
             else:
