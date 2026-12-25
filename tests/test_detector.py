@@ -410,3 +410,62 @@ def test_repeated_reset_replay_is_stable(name, kwargs):
     assert first_pass == second_pass, (
         f"{name}: replay after reset() differs from the as-constructed trace"
     )
+
+
+@pytest.mark.parametrize(
+    "detector_class", [detectors.IBDD, detectors.KolmogorovSmirnov]
+)
+def test_data_drift_detector_copies_its_input(detector_class):
+    """The caller may use one array for every observation."""
+
+    def run(reuse):
+        rng = np.random.default_rng(0)
+        reference = rng.normal(size=(30, 1))
+        detector = detector_class(window_size=30)
+        detector.fit(reference)
+        reference[:] = 100
+        row = np.zeros(1)
+        results = []
+        for row[0] in rng.normal(size=60):
+            detector.add_element(row if reuse else row.copy())
+            if detector.result is not None:
+                results.append(detector.result.statistic)
+        return results, detector.X_ref.tolist()
+
+    np.random.seed(0)
+    expected = run(reuse=False)
+    np.random.seed(0)
+    assert run(reuse=True) == expected
+    assert max(expected[1])[0] < 100
+
+
+def test_data_drift_auto_fit_copies_its_input():
+    detector = detectors.IBDD(window_size=3, auto_fit_samples=3)
+    row = np.zeros(1)
+    for row[0] in (1, 2, 3):
+        detector.add_element(row)
+    assert detector.X_ref.ravel().tolist() == [1, 2, 3]
+
+
+def test_ibdd_fit_after_a_drift_clears_the_drift():
+    detector = _fitted_ibdd(np.zeros(3))
+    for _ in range(3):
+        detector.add_element(1.0)
+    assert detector.detected_change()
+    history = list(detector.detection_index)
+
+    detector.fit(np.ones(3))
+    assert not detector.detected_change()
+    assert detector.idx == 3
+    assert detector.detection_index == history
+
+
+@pytest.mark.parametrize(
+    "detector_class", [detectors.IBDD, detectors.KolmogorovSmirnov]
+)
+def test_data_drift_detector_needs_a_feature(detector_class):
+    with pytest.raises(ValueError, match="must not be empty"):
+        detector_class(window_size=3).fit(np.zeros((3, 0)))
+    detector = detector_class(window_size=3, auto_fit_samples=3)
+    with pytest.raises(ValueError, match="at least one feature"):
+        detector.add_element(np.zeros(0))

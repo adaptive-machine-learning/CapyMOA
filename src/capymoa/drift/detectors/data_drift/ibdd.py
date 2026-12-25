@@ -50,9 +50,9 @@ class IBDD(BaseDataDriftDetector):
         * The thresholds are narrow and are checked on every step. Expect
           false alarms on stationary data, fewer with a larger
           ``n_consecutive``.
-        * The statistic depends on how far the values are from each other,
-          so a change that keeps the mean and variance of each feature is
-          not visible to it.
+        * Rows are compared by position, so their order affects the result. A
+          change that keeps the mean and variance of each feature can be
+          missed.
 
     Differences from the paper:
 
@@ -203,6 +203,7 @@ class IBDD(BaseDataDriftDetector):
         self._window.clear()
         self._window.extend(self._X_ref)
         self._result = None
+        self.in_concept_change = False
         self._lower, self._upper = self._initial_thresholds
         self._width_sum = self._upper - self._lower
         self._width_count = 1

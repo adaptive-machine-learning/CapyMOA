@@ -283,10 +283,10 @@ class BaseDataDriftDetector(BaseDriftDetector):
 
         if feature_names is None and hasattr(X, "columns"):
             feature_names = list(X.columns)
-        X = np.asarray(X)
+        X = np.array(X)  # A copy, because the caller may change the array
         if X.ndim == 1:
             X = X.reshape(-1, 1)
-        if X.shape[0] == 0:
+        if X.size == 0:
             raise ValueError("Reference data must not be empty")
         n_features = X.shape[1]
         if feature_names is not None:
@@ -319,10 +319,13 @@ class BaseDataDriftDetector(BaseDriftDetector):
         :raises RuntimeError: If the detector is not fitted and
             auto-fit mode is not enabled. Call :meth:`fit` first, or
             construct with ``auto_fit_samples``.
-        :raises ValueError: If the observation has a different number of
-            features than the reference.
+        :raises ValueError: If the observation has no features, or a different
+            number of features than the reference.
         """
-        element = np.asarray(element).ravel()
+        # A copy, because the caller may use the same array for the next element
+        element = np.array(element).ravel()
+        if element.size == 0:
+            raise ValueError("An observation must have at least one feature")
 
         if self._ref_buffer is not None:
             self._ref_buffer.append(element)
