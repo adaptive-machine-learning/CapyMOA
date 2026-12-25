@@ -207,7 +207,8 @@ tag_format = "v{version}"
 # Find and replace version variables in the following files
 version_variables = [
     "src/capymoa/__about__.py:__version__",
-    "docker/.env:CAPYMOA_VERSION"
+    "docker/.env:CAPYMOA_VERSION",
+    "CITATION.cff:version"
 ]
 
 [tool.semantic_release.branches.main]
