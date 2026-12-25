@@ -55,8 +55,15 @@ class ShrubsClassifier(_ShrubEnsembles, Classifier):
         """Initializes the ShrubEnsemble classifier with the given parameters.
 
         :param schema: Describes the stream's structure and types.
-        :param loss: The loss function to be used. Supported values are ``"mse"``,
-            ``"ce"``, and ``"h2"``.
+        :param loss: The loss that SGD minimises. It compares the output of the
+            ensemble, one score for each class, with the true class. Supported
+            values are:
+
+            * ``"mse"``: Mean squared error. The target is 1 for the true class
+              and 0 for the others.
+            * ``"ce"``: Cross-entropy, after a softmax of the scores.
+            * ``"h2"``: Squared hinge loss, ``max(0, 1 - t * score) ** 2``. The
+              target ``t`` is 1 for the true class and -1 for the others.
         :param step_size: The step size (i.e. learning rate of SGD) for updating
             the model. Can be a float or "adaptive". Adaptive reduces the step
             size with more estimators, i.e. sets it to ``1.0 / (n_estimators +

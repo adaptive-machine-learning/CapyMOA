@@ -82,7 +82,7 @@ class _ShrubEnsembles(ABC):
     ):
         """Initializes the ShrubEnsemble ensemble with the given parameters.
 
-        :param loss: Literal["mse","ce","h2"] - The loss function to be used. Supported values are "mse", "ce", and "h2".
+        :param loss: Literal["mse","ce","h2"] - The loss function to be used: mean squared error ("mse"), cross-entropy ("ce") or squared hinge loss ("h2"). Regression supports "mse" only.
         :param step_size: float|Literal["adaptive"] - The step size (i.e. learning rate of SGD) for updating the model. Can be a float or "adaptive". Adaptive reduces the step size with more estimators, i.e. sets it to 1.0 / (n_estimators + 1.0)
         :param ensemble_regularizer: Literal["hard-L0","L0","L1","none"] - The regularizer for the weights of the ensemble. Supported values are "none", "L0", "L1", and "hard-L0". Hard-L0 refers to L0 regularization via the prox-operator, whereas L0 and L1 refer to L0/L1 regularization via projection. Projection can be viewed as a softer regularization that drives the weights of each member towards 0, whereas hard-l0 limits the number of trees in the entire ensemble.
         :param l_ensemble_reg: float | int - The regularization strength. If `ensemble_regularizer = hard-L0`, then this parameter represent the total number of trees in the ensembles. If `ensemble_regularizer = L0` or `ensemble_regularizer = L1`, then this parameter is the regularization strength. This these cases the number of trees grow over time and only trees that do not contribute to the ensemble will be removed.
