@@ -283,10 +283,10 @@ class BaseDataDriftDetector(BaseDriftDetector):
 
         if feature_names is None and hasattr(X, "columns"):
             feature_names = list(X.columns)
-        X = np.asarray(X)
+        X = np.array(X)  # A copy, because the caller may change the array
         if X.ndim == 1:
             X = X.reshape(-1, 1)
-        if X.shape[0] == 0:
+        if X.size == 0:
             raise ValueError("Reference data must not be empty")
         n_features = X.shape[1]
         if feature_names is not None:
@@ -319,10 +319,13 @@ class BaseDataDriftDetector(BaseDriftDetector):
         :raises RuntimeError: If the detector is not fitted and
             auto-fit mode is not enabled. Call :meth:`fit` first, or
             construct with ``auto_fit_samples``.
-        :raises ValueError: If the observation has a different number of
-            features than the reference.
+        :raises ValueError: If the observation has no features, or a different
+            number of features than the reference.
         """
-        element = np.asarray(element).ravel()
+        # A copy, because the caller may use the same array for the next element
+        element = np.array(element).ravel()
+        if element.size == 0:
+            raise ValueError("An observation must have at least one feature")
 
         if self._ref_buffer is not None:
             self._ref_buffer.append(element)
@@ -347,7 +350,7 @@ class BaseDataDriftDetector(BaseDriftDetector):
 
         if len(self._window) >= self._window_size:
             X_test = np.vstack(self._window)
-            self._result = self._run_comparison(self._X_ref, X_test)
+            self._result = self._stream_comparison(self._X_ref, X_test)
             self.in_concept_change = self._result.is_drift
         else:
             self.in_concept_change = False
@@ -402,6 +405,16 @@ class BaseDataDriftDetector(BaseDriftDetector):
             # Restore auto-fit buffer if auto-fit mode was configured
             if self._auto_fit_samples is not None:
                 self._ref_buffer = []
+
+    def _stream_comparison(
+        self, X_ref: np.ndarray, X_test: np.ndarray
+    ) -> DataDriftResult:
+        """Compare the current window during :meth:`add_element`.
+
+        Override this in a detector that keeps state from one step to the
+        next, so that :meth:`compare` does not change that state.
+        """
+        return self._run_comparison(X_ref, X_test)
 
     def _run_comparison(self, X_ref: np.ndarray, X_test: np.ndarray) -> DataDriftResult:
         """Route to univariate (per-feature) or multivariate comparison."""
