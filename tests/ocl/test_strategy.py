@@ -23,6 +23,7 @@ from capymoa.ocl.strategy import (
     ASER,
     DER,
     DERPP,
+    EEC,
     EWC,
     LPR,
     LWF,
@@ -217,6 +218,22 @@ def _new_l2p(schema: Schema, **kwargs) -> L2P:
     return L2P(schema, TinySplitMNIST().task_mask, vit=_DummyViT(), **kwargs)
 
 
+def _new_eec(schema: Schema, **kwargs) -> EEC:
+    features = nn.Sequential(nn.Conv2d(1, 4, 3, padding=1), nn.ReLU())
+    model = nn.Sequential(features, nn.Flatten(), nn.Linear(4 * 16 * 16, 10))
+    return EEC(
+        schema,
+        model,
+        torch.optim.SGD(model.parameters(), lr=0.01),
+        feature_extractor=features,
+        reshape_input=True,
+        epochs=5,
+        subsequent_epochs=5,
+        autoencoder_epochs=2,
+        **kwargs,
+    )
+
+
 """
 Add new test cases here.
 
@@ -224,6 +241,13 @@ Use the `partial` function to create a new function with hyperparameters already
 set.
 """
 TEST_CASES: list[Case] = [
+    Case(
+        "EEC",
+        _new_eec,
+        Result(22.5, 20.4, 0.0),
+        # Autoencoders are added per task and concepts are outside ``module``.
+        test_state_load=False,
+    ),
     Case("PCR", _new_pcr, Result(69.5, 46.5, 46.6)),
     Case("LPR", new_constructor(LPR, lr=0.1, update_every=10), Result(25.5, 21.6, 9.4)),
     Case("ASER", _new_aser, Result(21.0, 18.8, 23.9)),
