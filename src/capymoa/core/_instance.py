@@ -1,4 +1,5 @@
 from collections.abc import Sequence
+from math import isfinite
 from typing import TYPE_CHECKING, TypeVar
 
 import numpy as np
@@ -226,15 +227,13 @@ class Instance:
             elif attr.isNominal():
                 indexes = schema._get_nominal_indexes(attr_idx)
                 index = indexes.get(value)
-                if value.isdecimal():
-                    # A number is used as the index. A number that is out of
-                    # range but is also a declared value is let through, because
-                    # some built-in CSV files have class labels that start at 1.
-                    # ``stream_from_file`` declares "2" as "2.0" when the column
-                    # has a missing value.
-                    declared = index is not None or f"{value}.0" in indexes
-                    if int(value) < len(indexes) or declared:
-                        index = int(value)
+                # A number is used as the index. A number that is out of range but
+                # is also a declared value is let through, because some built-in
+                # CSV files have class labels that start at 1.
+                if value.isdecimal() and (
+                    int(value) < len(indexes) or index is not None
+                ):
+                    index = int(value)
                 if index is None and value in _MISSING_NOMINAL_VALUES:
                     instance.setMissing(attr_idx)
                     continue
@@ -389,11 +388,14 @@ class LabeledInstance(Instance):
         :param x: A vector of features :class:`numpy.ndarray` containing float values.
         :param y_index: The index of the class label. -1 or NaN is a missing label.
         :raises ValueError: If the vector does not have one value for each feature
-            in the schema, or ``y_index`` is not a class of the schema.
+            in the schema, or ``y_index`` is not a class of the schema or not a
+            whole number.
         :return: A new :class:`LabeledInstance` object.
         """
         if np.isnan(y_index):
             y_index = -1
+        elif not isfinite(y_index) or y_index != int(y_index):
+            raise ValueError(f"A class index must be a whole number, got {y_index}.")
         y_index = int(y_index)
         labels = schema._label_values  # None for regression
         if labels is not None and not -1 <= y_index < len(labels):
