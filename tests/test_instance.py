@@ -156,16 +156,47 @@ def test_from_csv_row_accepts_indexes_and_missing_values():
     assert missing.y_index == -1
 
 
-def test_from_csv_row_keeps_digit_labels_that_start_at_one():
-    """Some built-in CSV files have the labels 1..k. The digit is still used as
-    the index, so the last label is out of range, but the row can be read."""
+@pytest.mark.parametrize(
+    "values",
+    [
+        ["0", "1"],
+        ["1", "2"],
+        ["1", "0"],
+        ["10", "20"],
+        ["0", "1", "3"],
+        ["-1", "0", "1"],
+        ["01", "1"],
+        ["x", "1", "5"],
+    ],
+)
+def test_from_csv_row_reads_a_declared_number_by_its_value(values):
     schema = Schema.from_custom(
-        ["f", "class"], "class", categories={"class": ["1", "2"]}
+        ["f", "class"], "class", categories={"f": values, "class": values}
     )
-    assert LabeledInstance.from_csv_row(schema, ["0", "1"]).y_index == 1
-    assert LabeledInstance.from_csv_row(schema, ["0", "2"]).y_index == 2
-    with pytest.raises(ValueError, match="'3' for attribute 'class'"):
-        LabeledInstance.from_csv_row(schema, ["0", "3"])
+    for index, value in enumerate(values):
+        instance = LabeledInstance.from_csv_row(schema, [value, value])
+        assert instance.x[0] == index
+        assert (instance.y_index, instance.y_label) == (index, value)
+
+
+@pytest.mark.parametrize(
+    ("values", "value"),
+    [
+        (["1", "2"], "0"),
+        (["1", "2"], "3"),
+        (["1", "2"], "01"),
+        (["10", "20"], "1"),
+        (["1.0", "2.0"], "1"),
+        (["-1", "-2"], "1"),
+        (["x", "1", "5"], "0"),
+    ],
+)
+def test_from_csv_row_has_no_index_if_a_value_is_a_number(values, value):
+    """An index here would be a wrong label without an error."""
+    schema = Schema.from_custom(["f", "class"], "class", categories={"class": values})
+    with pytest.raises(ValueError, match=f"'{value}' for attribute 'class'") as error:
+        LabeledInstance.from_csv_row(schema, ["0", value])
+    assert "index" not in str(error.value)
 
 
 def test_stream_from_file_labels_from_one_with_a_missing_label(tmp_path):
@@ -174,7 +205,26 @@ def test_stream_from_file_labels_from_one_with_a_missing_label(tmp_path):
     path.write_text("f,class\n0,1\n1,2\n2,?\n")
     stream = stream_from_file(path, target_type="categorical")
     assert stream.get_schema().get_label_values() == ["1", "2"]
-    assert [instance.y_index for instance in stream] == [1, 2, -1]
+    assert [instance.y_index for instance in stream] == [0, 1, -1]
+    stream.restart()
+    assert [instance.y_label for instance in stream] == ["1", "2", None]
+
+
+@pytest.mark.parametrize("values", [["0", "1"], ["1", "2", "3"], ["-1", "1"]])
+def test_stream_from_file_reads_the_same_labels_from_csv_and_arff(tmp_path, values):
+    rows = "".join(f"0.5,{value}\n" for value in reversed(values))
+    csv, arff = tmp_path / "data.csv", tmp_path / "data.arff"
+    csv.write_text("f,class\n" + rows)
+    arff.write_text(
+        "@relation data\n@attribute f numeric\n"
+        f"@attribute class {{{','.join(values)}}}\n@data\n{rows}"
+    )
+    from_csv, from_arff = (
+        [(i.y_index, i.y_label) for i in stream_from_file(p, target_type="categorical")]
+        for p in (csv, arff)
+    )
+    assert from_csv == from_arff
+    assert from_csv == list(reversed(list(enumerate(values))))
 
 
 @pytest.mark.parametrize(
