@@ -1,6 +1,29 @@
-"""Evaluator for clustering."""
+"""Evaluator and result types for clustering.
 
-from capymoa.base import Clusterer
+:func:`~capymoa.cluster.evaluate_cluster` returns a :class:`ClusterResults`. You can
+also use :class:`ClusteringEvaluator` in your own training loop.
+"""
+
+from copy import deepcopy
+
+from capymoa.base import Clusterer, ClusteringResult
+from capymoa.evaluation.results import RunInfo
+
+
+class ClusterResults(RunInfo):
+    """Results of evaluating a clusterer. See :func:`~capymoa.cluster.evaluate_cluster`.
+
+    The snapshots are taken every ``update_interval`` instances, and once more at
+    the end if the run does not end on an update. So snapshot ``i`` of both lists
+    is taken after ``min((i + 1) * update_interval, instances)`` instances. A
+    snapshot has no centers if the clusterer had no clusters yet. A list is empty
+    if the clusterer does not implement that kind of clusters.
+    """
+
+    #: Macro-cluster snapshots, one per update.
+    macro: list[ClusteringResult]
+    #: Micro-cluster snapshots, one per update.
+    micro: list[ClusteringResult]
 
 
 class ClusteringEvaluator:
@@ -40,16 +63,15 @@ class ClusteringEvaluator:
             self._update_measurements(clusterer)
 
     def _update_measurements(self, clusterer: Clusterer):
-        # update centers, weights, sizes, and radii
+        # Keep empty snapshots, so that both lists line up with the stream. Copy
+        # them, since a clusterer may reuse its result object.
         if clusterer.implements_macro_clusters():
             macro = clusterer.get_clustering_result()
-            if len(macro.get_centers()) > 0:
-                self.measurements["macro"].append(macro)
+            self.measurements["macro"].append(deepcopy(macro))
 
         if clusterer.implements_micro_clusters():
             micro = clusterer.get_micro_clustering_result()
-            if len(micro.get_centers()) > 0:
-                self.measurements["micro"].append(micro)
+            self.measurements["micro"].append(deepcopy(micro))
 
         # calculate silhouette score
         # TODO: delegate silhouette to moa

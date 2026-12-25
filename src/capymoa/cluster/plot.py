@@ -197,6 +197,14 @@ def plot_clustering_evolution(
     """
     macros = clusteringResults.get_measurements()["macro"]
     micros = clusteringResults.get_measurements()["micro"]
+    # Skip the updates where the clusterer had no clusters yet.
+    snapshots = [
+        (macro, micro)
+        for macro, micro in itertools.zip_longest(
+            macros, micros, fillvalue=ClusteringResult([], [], [], [])
+        )
+        if len(macro.get_centers()) > 0 or len(micro.get_centers()) > 0
+    ]
     gif_path = (
         "./gifmaker/" if intermediate_directory is None else intermediate_directory
     )
@@ -204,14 +212,10 @@ def plot_clustering_evolution(
     os.makedirs(gif_path, exist_ok=True)
     figs = []
     # calculate the number of trailing zeroes needed for the image names
-    num_images = max(len(micros), len(macros))
+    num_images = len(snapshots)
     num_digits = len(str(num_images))
     maxx, maxy, minx, miny = -np.inf, -np.inf, np.inf, np.inf
-    for i, (macro, micro) in enumerate(
-        itertools.zip_longest(
-            macros, micros, fillvalue=ClusteringResult([], [], [], [])
-        )
-    ):
+    for i, (macro, micro) in enumerate(snapshots):
         fig, e_minx, e_maxx, e_miny, e_maxy = _plot_clustering_state(
             clusteringResults.clusterer_name,
             macro,
