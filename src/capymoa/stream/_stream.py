@@ -527,11 +527,16 @@ class ARFFStream(MOAStream[_AnyInstance]):
 def _check_label_indexes(labels: np.ndarray) -> None:
     """Raise a ``ValueError`` if the class labels are not indexes from 0.
 
-    :param labels: The different labels in the data, without ``NaN``. -1 is a
-        missing label.
+    :param labels: The different labels in the data, without missing labels.
     """
+    for label in labels.tolist():
+        if not np.isfinite(label) or label != int(label):
+            raise ValueError(
+                f"Class labels must be whole numbers, but got {label}. "
+                "For regression, use target_type='numeric'."
+            )
     last = len(labels) - 1
-    wrong = [label for label in labels.tolist() if not -1 <= int(label) <= last]
+    wrong = [label for label in labels.tolist() if not 0 <= label <= last]
     if wrong:
         raise ValueError(
             f"NumpyStream uses class labels as indexes. With {len(labels)} different "
@@ -588,7 +593,8 @@ class NumpyStream(Stream[_AnyInstance]):
         :param feature_names: The names given to the features, defaults to None
         :param target_name: The name given to target values, defaults to None
         :param target_type: 'categorical' or 'numeric' target, defaults to None
-        :raises ValueError: If the target is categorical and a label is out of range.
+        :raises ValueError: If the target is categorical and a label is out of range
+            or is not a whole number.
         """
 
         features = []
@@ -604,7 +610,7 @@ class NumpyStream(Stream[_AnyInstance]):
         categories: dict[str, Sequence[str]] = {}
         if target_type == "categorical":
             labels = np.unique(y)
-            labels = labels[~np.isnan(labels)]
+            labels = labels[~np.isnan(labels) & (labels != -1)]
             n_classes = len(labels)
             _check_label_indexes(labels)
             categories[target_name] = [str(i) for i in range(n_classes)]

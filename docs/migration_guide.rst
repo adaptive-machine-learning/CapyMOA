@@ -14,12 +14,16 @@ results. Now it raises a ``ValueError`` that says what is wrong:
 * **Class labels in** :class:`~capymoa.stream.NumpyStream` must go from 0 to the
   number of classes minus 1. Labels such as 1 and 2 used to be read as the wrong
   class. If no label is missing, convert them with
-  ``y = np.unique(y, return_inverse=True)[1]``.
+  ``y = np.unique(y, return_inverse=True)[1]``. Labels that are not whole numbers
+  are an error, and the missing label ``-1`` no longer counts as a class.
 * **Arrays** given to ``from_array`` must have one value for each feature, and the
   class index must be in the schema.
 * **CSV rows** must have one value for each column. An unknown nominal value or
   class label is an error, and is no longer added to the schema. In a nominal
   column, an empty cell or ``NA`` is now a missing value, like ``?``.
+* **Class labels from** :func:`~capymoa.stream.stream_from_file` are the text in
+  the CSV file. Before, the labels 1 and 2 were named ``1.0`` and ``2.0`` if one
+  label was missing.
 
 v0.16 Migrating to Results Dicts
 --------------------------------
