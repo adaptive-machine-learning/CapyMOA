@@ -208,10 +208,6 @@ class ClassifierCumulative(TypedDict):
 
     ``P_c`` and ``R_c`` are the precision and recall of class ``c``.
     """
-    #: Area under the ROC curve (0 to 1), over the whole stream. Absent unless
-    #: ``roc_auc`` was set. Also absent if it is not defined: the stream does
-    #: not have two classes, or only one class was seen.
-    roc_auc: NotRequired[float]
 
 
 class ClassifierResults(RunInfo):
@@ -234,10 +230,36 @@ class ClassifierResults(RunInfo):
     windowed_per_class: NotRequired[PerClassWindows]
 
 
+_NO_ROC_AUC = (
+    "ROC AUC is not available in this version of CapyMOA. MOA keeps one score "
+    "per instance for it, so memory grows with the stream."
+)
+
+
+def _keeps_roc_auc_scores(moa_evaluator) -> bool:
+    """Tell if a MOA classification evaluator keeps scores for the ROC AUC.
+
+    MOA makes the store of scores at the first instance. An evaluator that was
+    used with ``rocAucOption`` set still adds to the store after the option is
+    cleared, so the option alone does not tell. The store is the protected field
+    ``auc``, which only Java reflection can read.
+    """
+    if not isinstance(moa_evaluator, BasicClassificationPerformanceEvaluator):
+        return False
+    if moa_evaluator.rocAucOption.isSet():
+        return True
+    store = BasicClassificationPerformanceEvaluator.class_.getDeclaredField("auc")
+    store.setAccessible(True)
+    return store.get(moa_evaluator) is not None
+
+
 class ClassificationEvaluator:
     """
     Wrapper for the Classification Performance Evaluator from MOA. By default, it uses the
     ``BasicClassificationPerformanceEvaluator``
+
+    It does not report the ROC AUC. MOA keeps one score per instance for that
+    metric, so memory grows with the stream.
     """
 
     def __init__(
@@ -245,17 +267,15 @@ class ClassificationEvaluator:
         schema: Schema,
         window_size: None | int = None,
         moa_evaluator: None | JClassificationPerformanceEvaluator = None,
-        roc_auc: bool = False,
     ):
         """Configure the cumulative and (optionally) windowed classification evaluator.
 
         :param schema: Defines the stream structure.
         :param window_size: If set collects windowed metrics with the given window size.
-        :param moa_evaluator: An alternative MOA evaluator.
-        :param roc_auc: Report the area under the ROC curve, for a stream with
-            two classes. Off by default: MOA keeps one score per instance, so
-            memory grows with the stream, and each read of the metrics goes
-            over all the scores.
+        :param moa_evaluator: An alternative MOA evaluator. Its ``rocAucOption``
+            must not be set.
+        :raises ValueError: If ``moa_evaluator`` has ROC AUC on, or still keeps
+            the scores for it.
         """
         self.instances_seen = 0
         self.result_windows = []
@@ -264,14 +284,18 @@ class ClassificationEvaluator:
         if moa_evaluator is None:
             self.moa_basic_evaluator = BasicClassificationPerformanceEvaluator()
         else:
+            if _keeps_roc_auc_scores(moa_evaluator):
+                raise ValueError(
+                    f"{_NO_ROC_AUC} The MOA evaluator has rocAucOption set, or "
+                    "still keeps the scores for it. Make a new MOA evaluator "
+                    "and do not set rocAucOption."
+                )
             self.moa_basic_evaluator = moa_evaluator
 
         self.moa_basic_evaluator.recallPerClassOption.set()
         self.moa_basic_evaluator.precisionPerClassOption.set()
         self.moa_basic_evaluator.precisionRecallOutputOption.set()
         self.moa_basic_evaluator.f1PerClassOption.set()
-        if roc_auc:
-            self.moa_basic_evaluator.rocAucOption.set()
         self.moa_basic_evaluator.prepareForUse()
 
         _attributeValues = ArrayList()
@@ -420,14 +444,11 @@ class ClassificationEvaluator:
         return float(self.metrics()[index])
 
     def roc_auc(self):
-        """Area under the ROC curve (0 to 1), over the whole stream.
+        """Not available in this version of CapyMOA.
 
-        :raises ValueError: If the evaluator was not made with ``roc_auc=True``.
+        :raises NotImplementedError: Always.
         """
-        header = self.metrics_header()
-        if "roc_auc" not in header:
-            raise ValueError("ROC AUC is off. Make the evaluator with roc_auc=True.")
-        return float(self.metrics()[header.index("roc_auc")])
+        raise NotImplementedError(_NO_ROC_AUC)
 
 
 class ClassificationWindowedEvaluator(ClassificationEvaluator):
@@ -439,7 +460,7 @@ class ClassificationWindowedEvaluator(ClassificationEvaluator):
     be obtained by invoking ```metrics()```
 
     It does not report the ROC AUC. MOA computes that metric over the whole stream
-    only, so use ``ClassificationEvaluator(schema, roc_auc=True)`` for it.
+    only, not over a window.
     """
 
     def __init__(self, schema: Schema, window_size: None | int = 1000):
@@ -496,13 +517,3 @@ class ClassificationWindowedEvaluator(ClassificationEvaluator):
 
     def recall(self):
         return self.metrics_per_window()["recall"].tolist()
-
-    def roc_auc(self):
-        """Not available: there is no windowed ROC AUC.
-
-        :raises ValueError: Always.
-        """
-        raise ValueError(
-            "There is no windowed ROC AUC. "
-            "Use ClassificationEvaluator(schema, roc_auc=True)."
-        )
