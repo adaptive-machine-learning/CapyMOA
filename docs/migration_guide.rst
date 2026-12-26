@@ -36,14 +36,18 @@ Breaking changes
   now score the point prediction. Expect different numbers than 0.15.
   Interval results no longer have ``r2`` and ``adjusted_r2``, and the windowed
   results no longer have ``rmae`` and ``rrmse``.
-* **ROC AUC is off by default.** In 0.15, classification results always had
-  ``roc_auc`` for a stream with two classes. MOA keeps one score per instance
-  for it, so memory grew with the stream and the run time grew faster than the
-  stream. Pass ``roc_auc=True`` to
-  :func:`~capymoa.classifier.evaluate_classifier` or
-  :func:`~capymoa.ssl.evaluate_ssl` to get ``results["cumulative"]["roc_auc"]``.
-  The windowed results no longer have ``roc_auc``. It was the value of the
-  whole stream up to each window, not of the window.
+* **ROC AUC is not available in classification evaluation.** In 0.15,
+  classification results always had ``roc_auc`` for a stream with two classes.
+  MOA keeps one score per instance for it, so memory grew with the stream and
+  the run time grew faster than the stream. The windowed value was the value of
+  the whole stream up to each window, not of the window.
+  :func:`~capymoa.classifier.evaluate_classifier` and
+  :func:`~capymoa.ssl.evaluate_ssl` no longer report ``roc_auc``. The
+  ``roc_auc()`` method of the classification evaluators raises an error, and
+  the evaluators refuse a MOA evaluator that has ``rocAucOption`` set. The
+  metric will come back when MOA can compute it without these costs. Until
+  then, keep the scores from ``predict_proba`` in your own loop and give them
+  to ``sklearn.metrics.roc_auc_score``.
 * **Plot helpers moved** to the domain modules, see the table below.
   ``write_to_file`` is gone. Results are plain dicts, so save them with
   :mod:`pickle`.

@@ -1,10 +1,11 @@
+import math
 from contextlib import nullcontext
-from itertools import islice, product
+from itertools import product
 
 import numpy as np
 import pytest
+from moa.evaluation import BasicClassificationPerformanceEvaluator
 from numpy.testing import assert_array_equal
-from sklearn.metrics import roc_auc_score
 from typing_extensions import override
 
 from capymoa.anomaly import HalfSpaceTrees, evaluate_anomaly
@@ -360,8 +361,8 @@ def test_optimise_flag_does_not_change_results(make_stream):
 
 
 @pytest.mark.parametrize("optimise", [True, False])
-def test_roc_auc_is_off_by_default(optimise):
-    """ROC AUC keeps one score per instance, so it is only computed if asked."""
+def test_results_have_no_roc_auc(optimise):
+    """ROC AUC keeps one score per instance in MOA, so it is not computed."""
     stream = ElectricityTiny()  # two classes
     results = evaluate_classifier(
         stream, NaiveBayes(stream.get_schema()), max_instances=500, optimise=optimise
@@ -376,81 +377,74 @@ def test_roc_auc_is_off_by_default(optimise):
     assert "roc_auc" not in ssl["windowed"]
 
 
-def test_roc_auc_matches_sklearn():
-    """With ``roc_auc=True`` the Java loop gives the ROC AUC of the whole stream."""
-    stream = ElectricityTiny()
-    schema = stream.get_schema()
-    results = evaluate_classifier(
-        stream, NaiveBayes(schema), max_instances=1000, roc_auc=True
-    )
+@pytest.mark.parametrize(
+    "make",
+    [
+        lambda schema: ClassificationEvaluator(schema=schema),
+        lambda schema: ClassificationWindowedEvaluator(schema=schema, window_size=2),
+    ],
+    ids=["cumulative", "windowed"],
+)
+def test_evaluators_have_no_roc_auc(make):
+    """The evaluators do not ask MOA for the ROC AUC, and say so."""
+    evaluator = make(ElectricityTiny().get_schema())
+    assert not evaluator.moa_basic_evaluator.rocAucOption.isSet()
 
-    # The same run by hand, keeping the score of class index 1 (MOA's positive
-    # class).
-    stream.restart()
-    learner = NaiveBayes(schema)
-    y_true, scores = [], []
-    for instance in islice(stream, 1000):
-        scores.append(learner.predict_proba(instance)[1])
-        y_true.append(instance.y_index)
-        learner.train(instance)
+    # Before the first update MOA has no metrics to read. The error must not
+    # depend on them.
+    with pytest.raises(NotImplementedError, match="ROC AUC is not available"):
+        evaluator.roc_auc()
 
-    assert results["cumulative"]["roc_auc"] == pytest.approx(
-        roc_auc_score(y_true, scores), abs=1e-6
-    )
-    # Turning it on changes nothing else, and there is no windowed ROC AUC.
-    without = evaluate_classifier(stream, NaiveBayes(schema), max_instances=1000)
-    assert "roc_auc" not in results["windowed"]
-    assert results["windowed"].keys() == without["windowed"].keys()
-    for key, value in without["cumulative"].items():
-        assert results["cumulative"][key] == pytest.approx(value, nan_ok=True)
-
-
-def test_roc_auc_other_ways_in():
-    """``roc_auc`` also works for SSL, a mapping, and more than two classes."""
-    stream = ElectricityTiny()
-    schema = stream.get_schema()
-
-    ssl = evaluate_ssl(stream, NaiveBayes(schema), max_instances=500, roc_auc=True)
-    assert 0.0 <= ssl["cumulative"]["roc_auc"] <= 1.0
-
-    many = evaluate_classifier(
-        stream, {"nb": NaiveBayes(schema)}, max_instances=500, roc_auc=True
-    )
-    assert 0.0 <= many["nb"]["cumulative"]["roc_auc"] <= 1.0
-
-    # ROC AUC is for two classes. With more it is left out, not NaN.
-    three = RandomTreeGenerator(num_classes=3)
-    results = evaluate_classifier(
-        three, NaiveBayes(three.get_schema()), max_instances=500, roc_auc=True
-    )
-    assert "roc_auc" not in results["cumulative"]
+    for y_true, y_pred in [(0, 0), (1, 1), (0, 1), (1, 1)]:
+        evaluator.update(y_true, y_pred)
+    assert "roc_auc" not in evaluator.metrics_header()
+    assert math.isnan(evaluator.moa_basic_evaluator.getROCAUC())
+    with pytest.raises(NotImplementedError, match="ROC AUC is not available"):
+        evaluator.roc_auc()
+    with pytest.raises(NotImplementedError, match="ROC AUC is not available"):
+        evaluator["roc_auc"]
 
 
-def test_roc_auc_evaluators():
-    """Only the whole stream evaluator has a ROC AUC, and only if asked."""
+def test_moa_evaluator_with_roc_auc_is_refused():
+    """A MOA evaluator that keeps ROC AUC scores is refused, new or used."""
     schema = ElectricityTiny().get_schema()
 
-    off = ClassificationEvaluator(schema=schema)
-    off.update(0, 1)
-    assert "roc_auc" not in off.metrics_header()
-    with pytest.raises(ValueError, match="roc_auc=True"):
-        off.roc_auc()
+    new = BasicClassificationPerformanceEvaluator()
+    new.rocAucOption.set()
+    with pytest.raises(ValueError, match="rocAucOption"):
+        ClassificationEvaluator(schema=schema, moa_evaluator=new)
 
-    on = ClassificationEvaluator(schema=schema, roc_auc=True)
+    # MOA makes the store of scores at the first instance. Clearing the option
+    # after that hides the metric, but MOA still adds a score per instance.
+    used = BasicClassificationPerformanceEvaluator()
+    evaluator = ClassificationEvaluator(schema=schema, moa_evaluator=used)
+    used.rocAucOption.set()
     for y_true, y_pred in [(0, 0), (1, 1), (0, 1), (1, 1)]:
-        on.update(y_true, y_pred)
-    assert on.roc_auc() == pytest.approx(0.75)
-    assert on["roc_auc"] == pytest.approx(0.75)
+        evaluator.update(y_true, y_pred)
+    used.rocAucOption.unset()
+    assert "roc_auc" not in evaluator.metrics_header()
+    with pytest.raises(ValueError, match="rocAucOption"):
+        ClassificationEvaluator(schema=schema, moa_evaluator=used)
 
-    # MOA's windowed evaluator would go over every score of the stream at each
-    # window, so it must not be asked for the ROC AUC.
-    windowed = ClassificationWindowedEvaluator(schema=schema, window_size=2)
-    assert not windowed.moa_evaluator.rocAucOption.isSet()
+    # The same with scores of one class only. MOA has no ROC AUC value then,
+    # but it has the store.
+    one_class = BasicClassificationPerformanceEvaluator()
+    evaluator = ClassificationEvaluator(schema=schema, moa_evaluator=one_class)
+    one_class.rocAucOption.set()
+    evaluator.update(0, 0)
+    one_class.rocAucOption.unset()
+    assert math.isnan(one_class.getROCAUC())
+    with pytest.raises(ValueError, match="rocAucOption"):
+        ClassificationEvaluator(schema=schema, moa_evaluator=one_class)
+
+    # Without the option, a used MOA evaluator is accepted and keeps its
+    # measurements.
+    plain = BasicClassificationPerformanceEvaluator()
+    first = ClassificationEvaluator(schema=schema, moa_evaluator=plain)
     for y_true, y_pred in [(0, 0), (1, 1), (0, 1), (1, 1)]:
-        windowed.update(y_true, y_pred)
-    assert "roc_auc" not in windowed.metrics_header()
-    with pytest.raises(ValueError, match="no windowed ROC AUC"):
-        windowed.roc_auc()
+        first.update(y_true, y_pred)
+    again = ClassificationEvaluator(schema=schema, moa_evaluator=plain)
+    assert again.accuracy() == pytest.approx(75.0)
 
 
 @pytest.mark.parametrize(
