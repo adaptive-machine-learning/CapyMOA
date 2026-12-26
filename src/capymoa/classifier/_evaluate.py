@@ -79,8 +79,17 @@ def _classifier_results(
     cumulative: ClassificationEvaluator,
     windowed: ClassificationWindowedEvaluator | None,
 ) -> ClassifierResults:
-    body = _results_body(name, stream, out, cumulative, windowed, ClassifierWindows)
-    if math.isnan(body["cumulative"]["roc_auc"]):
+    # Only the whole stream evaluator reports the ROC AUC, and only if asked.
+    body = _results_body(
+        name,
+        stream,
+        out,
+        cumulative,
+        windowed,
+        ClassifierWindows,
+        whole_stream_only=("roc_auc",),
+    )
+    if math.isnan(body["cumulative"].get("roc_auc", 0.0)):
         del body["cumulative"]["roc_auc"]
     body["cumulative_per_class"] = _per_class(cumulative)
     if windowed is not None:
@@ -101,6 +110,7 @@ def evaluate_classifier(
     progress_bar: bool | tqdm = False,
     batch_size: int = 1,
     warmup: int = 0,
+    roc_auc: bool = False,
 ) -> ClassifierResults: ...
 @overload
 def evaluate_classifier(
@@ -115,6 +125,7 @@ def evaluate_classifier(
     progress_bar: bool | tqdm = False,
     batch_size: int = 1,
     warmup: int = 0,
+    roc_auc: bool = False,
 ) -> dict[str, ClassifierResults]: ...
 def evaluate_classifier(
     stream: Stream,
@@ -128,6 +139,7 @@ def evaluate_classifier(
     progress_bar: bool | tqdm = False,
     batch_size: int = 1,
     warmup: int = 0,
+    roc_auc: bool = False,
 ) -> ClassifierResults | dict[str, ClassifierResults]:
     """Test-then-train a classifier, or many on one pass over a stream.
 
@@ -176,6 +188,11 @@ def evaluate_classifier(
     :param batch_size: Instances per mini-batch, for batch learners.
     :param warmup: Number of instances, from the start, to train on without testing.
         They count towards ``max_instances``.
+    :param roc_auc: Add the area under the ROC curve to ``cumulative``, for a
+        stream with two classes. Off by default: MOA keeps one score per
+        instance, so memory grows with the stream. There is no windowed ROC
+        AUC. In the Python loop the value comes from the predicted labels, not
+        from the scores of the learner.
     :return: The results, or a dict of results by name for a mapping.
     """
     many = isinstance(learner, Mapping)
@@ -196,7 +213,7 @@ def evaluate_classifier(
     ):
         run = _Run(
             learner,
-            ClassificationEvaluator(schema=schema),
+            ClassificationEvaluator(schema=schema, roc_auc=roc_auc),
             ClassificationWindowedEvaluator(schema=schema, window_size=window_size),
             store_y=store_y,
             store_predictions=store_predictions,
@@ -218,7 +235,7 @@ def evaluate_classifier(
             )
         runs[name] = _Run(
             each,
-            ClassificationEvaluator(schema=schema),
+            ClassificationEvaluator(schema=schema, roc_auc=roc_auc),
             windowed,
             store_y=store_y,
             store_predictions=store_predictions,

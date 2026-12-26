@@ -107,6 +107,7 @@ def evaluate_ssl(
     optimise: bool = True,
     restart_stream: bool = True,
     progress_bar: bool | tqdm = False,
+    roc_auc: bool = False,
 ) -> SSLResults:
     """Test-then-train a semi-supervised classifier on a stream.
 
@@ -145,6 +146,11 @@ def evaluate_ssl(
         stream.
     :param progress_bar: Enable, disable, or give a progress bar. The Java loop
         has no progress bar.
+    :param roc_auc: Add the area under the ROC curve to ``cumulative``, for a
+        stream with two classes. Off by default: MOA keeps one score per
+        instance, so memory grows with the stream. There is no windowed ROC
+        AUC. In the Python loop the value comes from the predicted labels, not
+        from the scores of the learner.
     :return: The results.
     """
     random_seed = resolve_seed(random_seed)
@@ -164,7 +170,7 @@ def evaluate_ssl(
     if _use_java_loop(stream, learner, optimise=optimise, window_size=window_size):
         run = _Run(
             learner,
-            ClassificationEvaluator(schema=schema),
+            ClassificationEvaluator(schema=schema, roc_auc=roc_auc),
             ClassificationWindowedEvaluator(schema=schema, window_size=window_size),
             store_y=store_y,
             store_predictions=store_predictions,
@@ -198,7 +204,7 @@ def evaluate_ssl(
         )
     run = _SSLRun(
         learner,
-        ClassificationEvaluator(schema=schema),
+        ClassificationEvaluator(schema=schema, roc_auc=roc_auc),
         windowed,
         delay_length=delay_length,
         label_probability=label_probability,
