@@ -1,26 +1,19 @@
-# Licensed under the Apache License, Version 2.0 (the "License");
-# you may not use this file except in compliance with the License.
-# You may obtain a copy of the License at
-#
-#     http://www.apache.org/licenses/LICENSE-2.0
-#
-# Unless required by applicable law or agreed to in writing, software
-# distributed under the License is distributed on an "AS IS" BASIS,
-# WITHOUT WARRANTIES OR CONDITIONS OF ANY KIND, either express or implied.
-# See the License for the specific language governing permissions and
-# limitations under the License.
+"""Growing Concept History (GroCH) classifier for recurring concept drift.
+
+Author and developer: Andrés L. Suárez-Cetrulo.
+"""
 
 from __future__ import annotations
 
 import collections
+import copy
+import logging
 from collections.abc import Callable, Sequence
-from dataclasses import dataclass, field
 from typing import Any, Literal
 
 import numpy as np
 
 from capymoa.base import Classifier, Clusterer, MOAClassifier, MOAClusterer
-from capymoa.cluster._gng import GNG, _per_group_mahalanobis_distance, _safe_inv
 from capymoa.core import (
     Instance,
     LabeledInstance,
@@ -29,59 +22,61 @@ from capymoa.core import (
 )
 from capymoa.drift.base_detector import BaseDriftDetector, MOADriftDetector
 from capymoa.drift.detectors import RDDM
-from capymoa.events import Dispatcher, Event
+from capymoa.drift.events import WarningEvent
+from capymoa.events import Dispatcher
 from capymoa.stream import Schema
 
-__all__ = [
-    "GroCH",
-    "GroCHDriftEvent",
-    "GroCHEvent",
-    "GroCHEvictionEvent",
-    "GroCHInsertionEvent",
-    "GroCHRetrievalEvent",
-    "GroCHWarningStartEvent",
-]
+from ._groch_gng import _GNG, _per_group_mahalanobis_distance, _safe_inv
+from .events import (
+    GroCHDriftEvent,
+    GroCHEvictionEvent,
+    GroCHInsertionEvent,
+    GroCHRetrievalEvent,
+    GroCHWarningStartEvent,
+)
+
+__all__ = ["GroCH"]
+
+logger = logging.getLogger(__name__)
 
 _DISTANCE_METRICS = ("Euclidean", "Mahalanobis")
 _MATRIX_MODES = ("1 matrix only", "n Matrices")
 _REPLACEMENT_POLICIES = ("FIFO", "Least Used Model")
 _RECURRING_PRIORITIES = ("Old", "New")
+_WARNINGLESS_MOA_DETECTORS = (
+    "ADWINChangeDetector",
+    "CusumDM",
+    "GeometricMovingAverageDM",
+    "PageHinkleyDM",
+    "SEEDChangeDetector",
+)
 
 
-@dataclass
-class GroCHEvent(Event):
-    """Base event emitted by :class:`GroCH` via ``self.events``."""
-
-    #: 1-based stream instance index at which the event occurred.
-    instance_index: int
-    #: Event subtype label (e.g. ``"WARNING-START"``, ``"RECURRING DRIFT"``, ``"INSERTION"``).
-    event_type: str
-    #: Current number of groups stored in Concept History.
-    ch_size: int
-    #: Matched or affected Concept History group identifier, if applicable.
-    group_id: int | None = None
-    #: Additional structured metadata associated with the event.
-    details: dict[str, Any] = field(default_factory=dict)
+def _detector_has_warning_zone(detector: BaseDriftDetector) -> bool:
+    """Return False for detectors that signal changes directly without a warning zone."""
+    if WarningEvent not in detector.emits:
+        return False
+    if isinstance(detector, MOADriftDetector):
+        java_cls_name = type(detector.moa_detector).__name__
+        if java_cls_name.endswith(_WARNINGLESS_MOA_DETECTORS):
+            return False
+    return True
 
 
-class GroCHWarningStartEvent(GroCHEvent):
-    """Emitted when GroCH enters a warning window."""
-
-
-class GroCHDriftEvent(GroCHEvent):
-    """Emitted when GroCH processes a drift signal (confirmed, recurring, early, or false alarm)."""
-
-
-class GroCHRetrievalEvent(GroCHEvent):
-    """Emitted when GroCH queries Concept History for a matching historical group."""
-
-
-class GroCHInsertionEvent(GroCHEvent):
-    """Emitted when GroCH evaluates or performs an insertion into Concept History."""
-
-
-class GroCHEvictionEvent(GroCHEvent):
-    """Emitted when GroCH evicts a historical classifier from a full group."""
+def _clone_detector(detector: BaseDriftDetector) -> BaseDriftDetector:
+    """Clone a live drift detector without calling ``copy.deepcopy`` on MOA objects."""
+    if isinstance(detector, MOADriftDetector):
+        cloned_java = detector.moa_detector.copy()
+        new_det = type(detector).from_params(params=detector.get_params())
+        new_det.moa_detector = cloned_java
+        new_det.in_concept_change = detector.in_concept_change
+        new_det.in_warning_zone = detector.in_warning_zone
+        new_det.detection_index = list(detector.detection_index)
+        new_det.warning_index = list(detector.warning_index)
+        new_det.data = list(detector.data)
+        new_det.idx = detector.idx
+        return new_det
+    return copy.deepcopy(detector)
 
 
 def _moa_euclidean_concept_distance(
@@ -188,7 +183,12 @@ def _moa_euclidean_concept_distance(
 def _snapshot_classifier(learner: Classifier) -> Classifier:
     """Clone a trained classifier without using ``copy.deepcopy`` on MOA/JPype objects."""
     if isinstance(learner, MOAClassifier):
-        cloned_java = learner.moa_learner.copy()
+        try:
+            cloned_java = learner.moa_learner.copy()
+        except Exception as exc:
+            raise TypeError(
+                f"Cannot snapshot classifier of type {type(learner).__name__!r}: {exc}"
+            ) from exc
         cls = type(learner)
         inst = cls.__new__(cls)
         Classifier.__init__(
@@ -198,10 +198,27 @@ def _snapshot_classifier(learner: Classifier) -> Classifier:
         inst.moa_learner = cloned_java
         return inst
     if hasattr(learner, "clone") and callable(learner.clone):
-        return learner.clone()
+        cloned = learner.clone()
+        if not isinstance(cloned, Classifier):
+            raise TypeError(
+                f"{type(learner).__name__}.clone() must return a Classifier, "
+                f"got {type(cloned).__name__!r}."
+            )
+        return cloned
+    if isinstance(learner, Classifier):
+        memo: dict[int, Any] = {}
+        schema_obj = getattr(learner, "schema", None)
+        if schema_obj is not None:
+            memo[id(schema_obj)] = schema_obj
+        try:
+            return copy.deepcopy(learner, memo=memo)
+        except Exception as exc:
+            raise TypeError(
+                f"Cannot snapshot classifier of type {type(learner).__name__!r}: {exc}"
+            ) from exc
     raise TypeError(
         f"Cannot snapshot classifier of type {type(learner).__name__!r}: "
-        "expected a MOAClassifier (cloned via Java .copy()) or a classifier implementing .clone()."
+        "expected a capymoa.base.Classifier."
     )
 
 
@@ -210,7 +227,13 @@ def _fresh_classifier(
 ) -> Classifier:
     """Create a fresh, untrained classifier from a template or factory."""
     if callable(template) and not isinstance(template, Classifier):
-        return template()
+        created = template()
+        if not isinstance(created, Classifier):
+            raise TypeError(
+                "base_learner factory must return a capymoa.base.Classifier instance, "
+                f"got {type(created).__name__!r}."
+            )
+        return created
     if isinstance(template, MOAClassifier):
         cloned_java = template.moa_learner.copy()
         cloned_java.resetLearning()
@@ -223,10 +246,27 @@ def _fresh_classifier(
         inst.moa_learner = cloned_java
         return inst
     if hasattr(template, "clone") and callable(template.clone):
-        return template.clone()
+        cloned = template.clone()
+        if not isinstance(cloned, Classifier):
+            raise TypeError(
+                f"{type(template).__name__}.clone() must return a Classifier, "
+                f"got {type(cloned).__name__!r}."
+            )
+        return cloned
+    if isinstance(template, Classifier):
+        if hasattr(template, "get_params") and hasattr(type(template), "from_params"):
+            try:
+                return type(template).from_params(
+                    schema,
+                    template.get_params(),
+                    getattr(template, "random_seed", None),
+                )
+            except (TypeError, ValueError):
+                return _snapshot_classifier(template)
+        return _snapshot_classifier(template)
     raise TypeError(
         f"Cannot create fresh classifier from {type(template).__name__!r}: "
-        "expected a MOAClassifier, a callable factory, or a classifier implementing .clone()."
+        "expected a capymoa.base.Classifier or a callable factory returning one."
     )
 
 
@@ -267,8 +307,10 @@ def _reset_detector_state(
     detector.reset(clean_history=clean_history)
 
 
-def _snapshot_clusterer(clusterer: Clusterer) -> Clusterer:
-    """Clone a trained clusterer without using ``copy.deepcopy`` on MOA/JPype objects."""
+def _snapshot_clusterer(clusterer: _GNG | Clusterer) -> _GNG | Clusterer:
+    """Clone a trained topology learner without using ``copy.deepcopy`` on MOA objects."""
+    if isinstance(clusterer, _GNG):
+        return clusterer.clone()
     if isinstance(clusterer, MOAClusterer):
         cloned_java = clusterer.moa_learner.copy()
         cls = type(clusterer)
@@ -281,9 +323,15 @@ def _snapshot_clusterer(clusterer: Clusterer) -> Clusterer:
         return inst
     if hasattr(clusterer, "clone") and callable(clusterer.clone):
         return clusterer.clone()
+    if isinstance(clusterer, Clusterer):
+        memo: dict[int, Any] = {}
+        schema_obj = getattr(clusterer, "schema", None)
+        if schema_obj is not None:
+            memo[id(schema_obj)] = schema_obj
+        return copy.deepcopy(clusterer, memo=memo)
     raise TypeError(
         f"Cannot snapshot clusterer of type {type(clusterer).__name__!r}: "
-        "expected a MOAClusterer or a clusterer implementing .clone()."
+        "expected a capymoa.base.Clusterer."
     )
 
 
@@ -302,22 +350,31 @@ def _fresh_clusterer(template: Clusterer, schema: Schema | None) -> Clusterer:
         return inst
     if hasattr(template, "clone") and callable(template.clone):
         return template.clone()
+    if isinstance(template, Clusterer):
+        if hasattr(template, "get_params") and hasattr(type(template), "from_params"):
+            return type(template).from_params(
+                schema,
+                template.get_params(),
+                getattr(template, "random_seed", None),
+            )
+        return _snapshot_clusterer(template)  # type: ignore[return-value]
     raise TypeError(
         f"Cannot clone clusterer of type {type(template).__name__!r}: "
-        "expected a MOAClusterer or a clusterer implementing .clone()."
+        "expected a capymoa.base.Clusterer."
     )
 
 
 class _TopologyDistillator:
-    """Wraps a CapyMOA ``Clusterer`` (default ``GNG``) to summarize stream distributions."""
+    """Wraps internal ``_GNG`` (or a custom ``Clusterer``) to summarize stream concepts."""
 
     def __init__(
         self,
-        clusterer: Clusterer,
+        clusterer: _GNG | Clusterer,
         schema: Schema | None = None,
         feature_subset: Sequence[int] | None = None,
         include_target: bool = False,
         train_online: bool = True,
+        max_buffer_size: int | None = 2000,
     ) -> None:
         self.clusterer = clusterer
         self.schema = schema
@@ -326,7 +383,9 @@ class _TopologyDistillator:
         )
         self.include_target = include_target
         self.train_online = train_online
+        self.max_buffer_size = max_buffer_size
         self._buffer: list[np.ndarray] = []
+        self._prototypes_at_last_explicit_flush: int = 0
 
     def _to_pattern(self, x: np.ndarray, y_index: int | None = None) -> np.ndarray:
         vec = np.asarray(x, dtype=np.float64)
@@ -338,7 +397,7 @@ class _TopologyDistillator:
         return vec
 
     def _train_pattern(self, pattern: np.ndarray) -> None:
-        if isinstance(self.clusterer, GNG):
+        if isinstance(self.clusterer, _GNG):
             self.clusterer.learn_array(pattern)
         else:
             if self.schema is None:
@@ -349,36 +408,48 @@ class _TopologyDistillator:
 
     def learn_vector(self, x: np.ndarray, y_index: int | None = None) -> None:
         pattern = self._to_pattern(x, y_index)
+        if not np.all(np.isfinite(pattern)):
+            return
         if self.train_online:
             self._train_pattern(pattern)
         else:
             self._buffer.append(pattern)
+            if (
+                self.max_buffer_size is not None
+                and len(self._buffer) >= self.max_buffer_size
+            ):
+                self.train_from_buffer(explicit=False)
 
-    def train_from_buffer(self) -> None:
-        if not self._buffer:
-            return
-        for pattern in self._buffer:
-            self._train_pattern(pattern)
-        self._buffer.clear()
+    def train_from_buffer(self, *, explicit: bool = True) -> None:
+        if self._buffer:
+            for pattern in self._buffer:
+                self._train_pattern(pattern)
+            self._buffer.clear()
+        if explicit and isinstance(self.clusterer, _GNG):
+            self._prototypes_at_last_explicit_flush = int(
+                self.clusterer.n_prototypes_created
+            )
 
     @property
     def n_prototypes_created(self) -> int:
         self.train_from_buffer()
-        if isinstance(self.clusterer, GNG):
+        if isinstance(self.clusterer, _GNG):
             return int(self.clusterer.n_prototypes_created)
         return len(self.prototypes_array)
 
     @property
     def n_prototypes_created_unflushed(self) -> int:
-        """Prototype count without training buffered samples (as MOA's event log reads it)."""
-        if isinstance(self.clusterer, GNG):
+        """Prototype count as of the last explicit flush (as MOA's buffered GNG reports it)."""
+        if not self.train_online and isinstance(self.clusterer, _GNG):
+            return self._prototypes_at_last_explicit_flush
+        if isinstance(self.clusterer, _GNG):
             return int(self.clusterer.n_prototypes_created)
         return self.n_prototypes_created
 
     @property
     def prototypes_array(self) -> np.ndarray:
         self.train_from_buffer()
-        if isinstance(self.clusterer, GNG):
+        if isinstance(self.clusterer, _GNG):
             return self.clusterer.prototypes_array
         if self.clusterer.implements_micro_clusters():
             centers = self.clusterer.get_micro_clustering_result().get_centers()
@@ -389,16 +460,23 @@ class _TopologyDistillator:
         return np.asarray(centers, dtype=np.float64)
 
     def clone(self) -> _TopologyDistillator:
-        if not self.train_online:
-            self.train_from_buffer()
         cloned = _TopologyDistillator(
             clusterer=_snapshot_clusterer(self.clusterer),
             schema=self.schema,
             feature_subset=self.feature_subset,
             include_target=self.include_target,
             train_online=self.train_online,
+            max_buffer_size=self.max_buffer_size,
         )
         cloned._buffer = [b.copy() for b in self._buffer]
+        cloned._prototypes_at_last_explicit_flush = (
+            self._prototypes_at_last_explicit_flush
+        )
+        return cloned
+
+    def __deepcopy__(self, memo: dict[int, Any]) -> _TopologyDistillator:
+        cloned = self.clone()
+        memo[id(self)] = cloned
         return cloned
 
 
@@ -432,6 +510,15 @@ class _LocalLearner:
         cloned.instances_trained = self.instances_trained
         cloned.cum_evaluated = self.cum_evaluated
         cloned.cum_correct = self.cum_correct
+        if self._w_results is not None:
+            cloned._w_results = collections.deque(
+                self._w_results, maxlen=self._w_results.maxlen
+            )
+        return cloned
+
+    def __deepcopy__(self, memo: dict[int, Any]) -> _LocalLearner:
+        cloned = self.clone()
+        memo[id(self)] = cloned
         return cloned
 
 
@@ -442,27 +529,32 @@ class GroCH(Classifier):
     classifier, a background classifier trained during drift warnings, and a
     topology-indexed Concept History (CH) using Growing Neural Gas (GNG)
     summaries of past concepts. When concept drift is detected, GroCH compares
-    the current concept's topology against stored groups using Mahalanobis or
-    Euclidean distance and reactivates the best matching historical classifier
+    the current concept's topology against stored groups using Euclidean or
+    Mahalanobis distance and reactivates the best matching historical classifier
     when a recurring concept is identified.
 
-    Concept History lifecycle events are emitted via ``self.events``
-    (:class:`~capymoa.events.Dispatcher`).
+    Concept History lifecycle events (defined in :mod:`capymoa.classifier.events`)
+    are emitted via ``self.events`` (:class:`~capymoa.events.Dispatcher`).
 
-    >>> from capymoa.classifier import GroCH, HoeffdingTree
+    Author and developer: Andrés L. Suárez-Cetrulo.
+
+    >>> from capymoa.classifier import GroCH, evaluate_classifier
     >>> from capymoa.datasets import ElectricityTiny
-    >>> from capymoa.evaluation import prequential_evaluation
     >>>
     >>> stream = ElectricityTiny()
     >>> classifier = GroCH(
     ...     schema=stream.get_schema(),
-    ...     base_learner=HoeffdingTree(schema=stream.get_schema()),
-    ...     distance_metric="Euclidean",
-    ...     console_log_level=0,
+    ...     min_w_size_for_drift=2,
+    ...     min_insertion_threshold=50,
+    ...     random_seed=1,
     ... )
-    >>> results = prequential_evaluation(stream, classifier, max_instances=1000)
-    >>> results["cumulative"]["accuracy"] > 50.0
-    True
+    >>> results = evaluate_classifier(stream, classifier)
+    >>> print(f"{results['cumulative']['accuracy']:.2f}")
+    89.25
+    >>> classifier.detection_index
+    [182, 454, 907, 1590, 1795, 1984]
+    >>> classifier.recurring_drift_index
+    [1590, 1984]
 
     .. [#0] `Suárez-Cetrulo, A. L., Cervantes, A., & Quintana, D. (2026).
              A growing concept history of recurring classifiers for high-frequency
@@ -481,11 +573,11 @@ class GroCH(Classifier):
     def __init__(
         self,
         schema: Schema,
-        random_seed: int | None = 1,
+        random_seed: int | None = None,
         base_learner: Classifier | Callable[[], Classifier] | None = None,
         drift_detection_method: BaseDriftDetector | None = None,
         warning_detection_method: BaseDriftDetector | None = None,
-        distance_metric: Literal["Euclidean", "Mahalanobis"] = "Mahalanobis",
+        distance_metric: Literal["Euclidean", "Mahalanobis"] = "Euclidean",
         number_of_matrices: Literal["1 matrix only", "n Matrices"] = "1 matrix only",
         inv_cov: np.ndarray | None = None,
         dist_threshold: float = 1.0,
@@ -496,11 +588,12 @@ class GroCH(Classifier):
         beta_penalty: float = 0.5,
         gng_lambda: int = 5,
         gng_max_age: int = 200,
-        gng_max_nodes: int | None = None,
+        gng_max_nodes: int | None = 300,
         gng_eps_b: float = 0.2,
         gng_eps_n: float = 0.006,
         gng_alpha: float = 0.5,
         gng_d: float = 0.995,
+        max_topology_buffer: int | None = 2000,
         evaluator_width: int | None = None,
         group_replacement_policy: Literal["FIFO", "Least Used Model"] = "FIFO",
         priority_of_recurring_classifiers: Literal["Old", "New"] = "New",
@@ -531,18 +624,20 @@ class GroCH(Classifier):
     ) -> None:
         """Initialize the GroCH meta-classifier.
 
-        :param schema: Schema describing the stream's attributes and target classes.
-        :param random_seed: Random seed passed to the default base learner.
-        :param base_learner: Base CapyMOA ``Classifier`` instance (e.g. ``MOAClassifier``)
-            or zero-argument factory callable. Defaults to ``HoeffdingTree``.
+        :param schema: Classification schema describing stream attributes and classes.
+        :param random_seed: Seed for random choices. ``None`` draws a fresh seed from
+            NumPy's global random generator.
+        :param base_learner: Base CapyMOA ``Classifier`` instance or zero-argument
+            factory callable returning one. Defaults to ``HoeffdingTree``.
         :param drift_detection_method: Primary drift detector. Defaults to ``RDDM()``.
         :param warning_detection_method: Optional warning detector. When ``None``, shares
-            ``drift_detection_method``.
-        :param distance_metric: Concept similarity metric (``"Euclidean"`` or ``"Mahalanobis"``).
-            ``"Euclidean"`` follows MOA's range-normalised nearest-prototype distance, where
-            nominal attributes contribute ``0`` or ``1``. When ``"Mahalanobis"`` is selected
-            with ``"1 matrix only"`` and neither ``pre_training_data`` nor ``inv_cov`` is
-            provided, GroCH falls back automatically to Euclidean distance.
+            ``drift_detection_method`` if it emits warnings, or pairs an
+            ``ADWIN(delta=0.01)`` warning detector when ``drift_detection_method`` has
+            no warning zone.
+        :param distance_metric: Concept similarity metric (``"Euclidean"`` or
+            ``"Mahalanobis"``). Defaults to ``"Euclidean"``. When ``"Mahalanobis"`` is
+            selected with ``"1 matrix only"``, either ``inv_cov`` or ``pre_training_data``
+            must be provided.
         :param number_of_matrices: Mahalanobis covariance mode (``"1 matrix only"`` for a
             single global precision matrix, or ``"n Matrices"`` for per-group pooled
             covariance).
@@ -551,73 +646,83 @@ class GroCH(Classifier):
         :param dist_threshold: Maximum prototype-to-group distance threshold (``sigma``).
         :param max_group_size: Maximum number of stored classifiers per group (``omega``).
         :param default_window: Maximum warning window size before reset (``mu``).
-        :param min_insertion_threshold: Minimum trained instances required before inserting the
-            active classifier into the Concept History (``beta_stability``).
-        :param min_w_size_for_drift: Minimum warning window length for a normal drift (``theta``).
+        :param min_insertion_threshold: Minimum trained instances required before inserting
+            the active classifier into the Concept History (``beta_stability``).
+        :param min_w_size_for_drift: Minimum warning window length for a normal drift
+            (``theta``).
         :param beta_penalty: Multiplicative weight factor for weighted warning tests.
-        :param gng_lambda: GNG node insertion interval.
-        :param gng_max_age: GNG maximum edge age before pruning.
-        :param gng_max_nodes: Optional maximum number of GNG units.
+        :param gng_lambda: GNG node insertion interval (must be ``>= 1``).
+        :param gng_max_age: GNG maximum edge age before pruning (must be ``>= 1``).
+        :param gng_max_nodes: Maximum number of GNG prototype units per concept
+            (defaults to ``300``; pass ``None`` for uncapped duration-dependent
+            prototype growth as in the original paper).
         :param gng_eps_b: GNG learning rate for the winning unit.
         :param gng_eps_n: GNG learning rate for topological neighbors of the winner.
         :param gng_alpha: GNG error reduction factor on unit insertion.
         :param gng_d: GNG global per-step error decay factor.
-        :param evaluator_width: Optional maximum length of the per-learner evaluation window
-            during warnings. ``None`` (default) keeps every result of the warning window,
-            as MOA does.
+        :param max_topology_buffer: Chunk size for flushing buffered pre-drift vectors
+            into the topology learner when ``train_topology_online=False`` (defaults to
+            ``2000``; ``None`` buffers until drift).
+        :param evaluator_width: Optional maximum length of the per-learner evaluation
+            window during warnings. ``None`` keeps every result of the warning window.
         :param group_replacement_policy: Group eviction policy (``"FIFO"`` or
             ``"Least Used Model"``).
         :param priority_of_recurring_classifiers: Tie-breaking order among equal-error
             historical classifiers (``"Old"`` or ``"New"``).
-        :param min_topology_size_for_drift: Minimum number of created prototypes required before
-            inserting into the Concept History.
-        :param always_insert: If ``True``, always insert into the matched group even without
-            error improvement.
-        :param force_early_drifts: If ``True``, evaluate active vs. background transitions even
-            when the warning window is shorter than ``min_w_size_for_drift``.
-        :param insert_on_early_drift: If ``True``, allow Concept History insertion on early
-            drifts.
-        :param always_reset_warning_at_early_drift: If ``True``, reset the warning window before
-            background training on early drifts.
-        :param save_classifiers_on_false_alarm: If ``True``, save the warning-onset snapshot
-            into the Concept History on false alarms.
+        :param min_topology_size_for_drift: Minimum number of created prototypes required
+            before inserting into the Concept History.
+        :param always_insert: If ``True``, always insert into the matched group even
+            without error improvement.
+        :param force_early_drifts: If ``True``, evaluate active vs. background transitions
+            even when the warning window is shorter than ``min_w_size_for_drift``.
+        :param insert_on_early_drift: If ``True``, allow Concept History insertion on
+            early drifts.
+        :param always_reset_warning_at_early_drift: If ``True``, reset the warning window
+            before background training on early drifts.
+        :param save_classifiers_on_false_alarm: If ``True``, save the warning-onset
+            snapshot into the Concept History on false alarms.
         :param train_on_warn: If ``True``, train the background classifier during warnings.
         :param train_active_on_warn: If ``True``, continue training the active classifier
             during warnings; defaults to ``train_on_warn``.
-        :param train_after_drift_evaluation: If ``True``, train learners and update topology
-            after drift detection rather than before.
+        :param train_after_drift_evaluation: If ``True``, train learners and update
+            topology after drift detection rather than before.
         :param train_recurring_on_w: If ``True``, replay warning window instances onto a
             reactivated historical classifier.
         :param weighted_tests_on_warn: If ``True``, switch warning predictions to the
             background classifier when its weight exceeds the active classifier's weight.
-        :param test_with_bkg_on_warn: If ``True``, predict with the background classifier once
-            the warning window reaches ``min_w_size_for_drift``.
-        :param end_of_warning_after_warning_zone: If ``True``, reset the warning window when
-            exiting the warning zone.
-        :param active_better_when_bkg_nan: If ``True``, prefer the active classifier (using
-            cumulative accuracy fallback) when the background window error is NaN.
+        :param test_with_bkg_on_warn: If ``True``, predict with the background classifier
+            once the warning window reaches ``min_w_size_for_drift``.
+        :param end_of_warning_after_warning_zone: If ``True``, reset the warning window
+            when exiting the warning zone.
+        :param active_better_when_bkg_nan: If ``True``, prefer the active classifier
+            (using cumulative accuracy fallback) when the background window error is NaN.
         :param update_group_topologies: If ``True``, update the matched group's stored
             topology upon insertion.
         :param multi_cluster: If ``True``, evaluate classifiers across all groups within
             ``dist_threshold``.
         :param feature_subset: Optional sequence of feature indices for topology learning.
-        :param include_target_in_topology: If ``True`` (default, as MOA's ``GNG -b``), append
-            ``y_index`` to topology vectors.
+        :param include_target_in_topology: If ``True`` (default), append ``y_index`` to
+            topology vectors.
         :param train_topology_online: If ``True``, update GNG on each sample; if ``False``
-            (default, as MOA), buffer samples and train GNG when the topology is read.
-        :param topology_learner: Optional CapyMOA ``Clusterer`` template (e.g.
-            :class:`capymoa.cluster.GNG` or a ``MOAClusterer``). Defaults to ``GNG``.
+            (default), buffer pre-drift samples and flush in chunks of
+            ``max_topology_buffer`` (and on drift).
+        :param topology_learner: Optional CapyMOA ``Clusterer`` template overriding the
+            internal GNG topology learner.
         :param pre_training_data: Optional sequence of ``(instances, base_model)`` pairs
-            used to pre-populate the Concept History. With ``"1 matrix only"``, these
-            instances also define the global population covariance matrix.
+            used to pre-populate the Concept History and estimate global covariance.
         :param gng_dist_metric: Optional distance metric override for internal GNG updates
-            (``"Euclidean"`` or ``"Mahalanobis"``). By default GNG uses Mahalanobis when
-            ``number_of_matrices="1 matrix only"`` and a covariance matrix is available
-            (as MOA does, even for ``distance_metric="Euclidean"``), and Euclidean otherwise.
-        :param console_log_level: Console logging verbosity (``0`` for silent, ``1``-``3``).
+            (``"Euclidean"`` or ``"Mahalanobis"``).
+        :param console_log_level: Logging verbosity emitted through ``logging``
+            (``0`` for silent, ``1`` for info, ``>= 2`` for debug).
         """
-        super().__init__(schema=schema, random_seed=random_seed)
-
+        if (
+            schema is None
+            or not isinstance(schema, Schema)
+            or not schema.is_classification()
+        ):
+            raise ValueError(
+                "GroCH requires a classification Schema (`schema.is_classification()` must be True)."
+            )
         if distance_metric not in _DISTANCE_METRICS:
             raise ValueError(
                 f"Invalid distance_metric={distance_metric!r}; expected one of {_DISTANCE_METRICS}."
@@ -640,6 +745,106 @@ class GroCH(Classifier):
             raise ValueError(
                 f"Invalid gng_dist_metric={gng_dist_metric!r}; expected one of {_DISTANCE_METRICS}."
             )
+
+        if dist_threshold < 0.0:
+            raise ValueError(f"dist_threshold must be >= 0, got {dist_threshold}.")
+        if max_group_size < 1:
+            raise ValueError(f"max_group_size must be >= 1, got {max_group_size}.")
+        if default_window < 1:
+            raise ValueError(f"default_window must be >= 1, got {default_window}.")
+        if min_insertion_threshold < 0:
+            raise ValueError(
+                f"min_insertion_threshold must be >= 0, got {min_insertion_threshold}."
+            )
+        if min_w_size_for_drift < 1:
+            raise ValueError(
+                f"min_w_size_for_drift must be >= 1, got {min_w_size_for_drift}."
+            )
+        if beta_penalty <= 0.0:
+            raise ValueError(f"beta_penalty must be > 0, got {beta_penalty}.")
+        if gng_lambda < 1:
+            raise ValueError(f"gng_lambda must be >= 1, got {gng_lambda}.")
+        if gng_max_age < 1:
+            raise ValueError(f"gng_max_age must be >= 1, got {gng_max_age}.")
+        if gng_max_nodes is not None and gng_max_nodes < 2:
+            raise ValueError(
+                f"gng_max_nodes must be >= 2 or None, got {gng_max_nodes}."
+            )
+        if max_topology_buffer is not None and max_topology_buffer < 2:
+            raise ValueError(
+                f"max_topology_buffer must be >= 2 or None, got {max_topology_buffer}."
+            )
+        if min_topology_size_for_drift < 1:
+            raise ValueError(
+                f"min_topology_size_for_drift must be >= 1, got {min_topology_size_for_drift}."
+            )
+        if evaluator_width is not None and evaluator_width < 1:
+            raise ValueError(
+                f"evaluator_width must be >= 1 or None, got {evaluator_width}."
+            )
+
+        n_attrs = schema.get_num_attributes()
+        if feature_subset is not None:
+            feat_list: list[int] | None = [int(idx) for idx in feature_subset]
+            if not feat_list or any(idx < 0 or idx >= n_attrs for idx in feat_list):
+                raise ValueError(
+                    f"feature_subset must be a non-empty sequence of indices in [0, {n_attrs - 1}]."
+                )
+        else:
+            feat_list = None
+
+        topo_dim = (len(feat_list) if feat_list is not None else n_attrs) + (
+            1 if include_target_in_topology else 0
+        )
+        if inv_cov is not None:
+            inv_cov_arr: np.ndarray | None = np.asarray(
+                inv_cov, dtype=np.float64
+            ).copy()
+            if (
+                inv_cov_arr.ndim != 2
+                or inv_cov_arr.shape != (topo_dim, topo_dim)
+                or not np.all(np.isfinite(inv_cov_arr))
+            ):
+                raise ValueError(
+                    f"inv_cov must be a finite 2D array of shape ({topo_dim}, {topo_dim}), "
+                    f"got shape {inv_cov_arr.shape}."
+                )
+        else:
+            inv_cov_arr = None
+
+        if (
+            distance_metric == "Mahalanobis"
+            and number_of_matrices == "1 matrix only"
+            and inv_cov_arr is None
+            and not pre_training_data
+        ):
+            raise ValueError(
+                "distance_metric='Mahalanobis' with number_of_matrices='1 matrix only' "
+                "requires `inv_cov` or `pre_training_data`, or set "
+                "number_of_matrices='n Matrices'."
+            )
+
+        if drift_detection_method is not None and not isinstance(
+            drift_detection_method, BaseDriftDetector
+        ):
+            raise TypeError(
+                "drift_detection_method must be a BaseDriftDetector instance, "
+                f"got {type(drift_detection_method).__name__!r}."
+            )
+        if warning_detection_method is not None and not isinstance(
+            warning_detection_method, BaseDriftDetector
+        ):
+            raise TypeError(
+                "warning_detection_method must be a BaseDriftDetector instance, "
+                f"got {type(warning_detection_method).__name__!r}."
+            )
+        if topology_learner is not None and not isinstance(topology_learner, Clusterer):
+            raise TypeError(
+                "topology_learner must be a capymoa.base.Clusterer instance, "
+                f"got {type(topology_learner).__name__!r}."
+            )
+
+        super().__init__(schema=schema, random_seed=random_seed)
 
         if base_learner is None:
             from capymoa.classifier._hoeffding_tree import HoeffdingTree
@@ -678,6 +883,7 @@ class GroCH(Classifier):
         self.gng_eps_n = gng_eps_n
         self.gng_alpha = gng_alpha
         self.gng_d = gng_d
+        self.max_topology_buffer = max_topology_buffer
         self.group_replacement_policy = group_replacement_policy
         self.priority_of_recurring = priority_of_recurring_classifiers
         self.min_topology_size_for_drift = min_topology_size_for_drift
@@ -698,9 +904,7 @@ class GroCH(Classifier):
         self.active_better_when_bkg_nan = active_better_when_bkg_nan
         self.update_group_topologies = update_group_topologies
         self.multi_cluster = multi_cluster
-        self.feature_subset = (
-            list(feature_subset) if feature_subset is not None else None
-        )
+        self.feature_subset = feat_list
         self.include_target_in_topology = include_target_in_topology
         self.train_topology_online = train_topology_online
         self._topology_template: Clusterer | None = (
@@ -710,7 +914,9 @@ class GroCH(Classifier):
         )
         if gng_dist_metric is not None:
             self.gng_dist_metric = gng_dist_metric
-        elif number_of_matrices == "1 matrix only":
+        elif number_of_matrices == "1 matrix only" and (
+            inv_cov_arr is not None or bool(pre_training_data)
+        ):
             self.gng_dist_metric = "Mahalanobis"
         else:
             self.gng_dist_metric = "Euclidean"
@@ -718,29 +924,22 @@ class GroCH(Classifier):
 
         self._evaluator_width: int | None = evaluator_width
 
-        self._stream_nominal_mask: np.ndarray | None = None
-        if schema is not None:
-            header = schema.get_moa_header()
-            feat_indices = (
-                self.feature_subset
-                if self.feature_subset is not None
-                else range(schema.get_num_attributes())
-            )
-            mask = [
-                bool(header.attribute(int(idx)).isNominal()) for idx in feat_indices
-            ]
-            if self.include_target_in_topology:
-                mask.append(bool(header.classAttribute().isNominal()))
-            self._stream_nominal_mask = np.asarray(mask, dtype=bool)
-        self._active_nominal_mask: np.ndarray | None = (
-            self._stream_nominal_mask.copy()
-            if self._stream_nominal_mask is not None
-            else None
+        header = schema.get_moa_header()
+        feat_indices = (
+            self.feature_subset if self.feature_subset is not None else range(n_attrs)
         )
+        mask = [bool(header.attribute(int(idx)).isNominal()) for idx in feat_indices]
+        if self.include_target_in_topology:
+            mask.append(bool(header.classAttribute().isNominal()))
+        self._stream_nominal_mask: np.ndarray | None = np.asarray(mask, dtype=bool)
+        self._active_nominal_mask: np.ndarray | None = self._stream_nominal_mask.copy()
 
         # Runtime detectors (live CapyMOA BaseDriftDetector instances so
         # detection_index/warning_index/idx/events stay intact across resets;
         # MOA detectors reset via Java .copy(), never copy.deepcopy).
+        self._drift_has_warning_zone: bool = _detector_has_warning_zone(
+            self.drift_detector
+        )
         self._drift_java_template = _capture_detector_java_template(self.drift_detector)
         _reset_detector_state(
             self.drift_detector,
@@ -748,7 +947,14 @@ class GroCH(Classifier):
             clean_history=(self.drift_detector.idx > 0),
         )
         self._drift_detector = self.drift_detector
-        if warning_detection_method is None or (
+        if warning_detection_method is None and not self._drift_has_warning_zone:
+            from capymoa.drift.detectors import ADWIN
+
+            auto_warn = ADWIN(delta=0.01)
+            self._warning_java_template = _capture_detector_java_template(auto_warn)
+            self.warning_detector = auto_warn
+            self._warning_detector = auto_warn
+        elif warning_detection_method is None or (
             warning_detection_method is drift_detection_method
         ):
             self.warning_detector = self.drift_detector
@@ -767,17 +973,13 @@ class GroCH(Classifier):
             self._warning_detector = self.warning_detector
 
         # Mahalanobis state
-        self._inv_cov: np.ndarray | None = (
-            np.asarray(inv_cov, dtype=np.float64).copy()
-            if inv_cov is not None
-            else None
-        )
+        self._inv_cov: np.ndarray | None = inv_cov_arr
 
-        # Active topology & learners
+        # Active topology & learners (probe snapshot capability eagerly in __init__)
         self._active_distillator: _TopologyDistillator = self._create_distillator()
-        self.c: _LocalLearner = _LocalLearner(
-            _fresh_classifier(self._learner_template, schema), created_at=0
-        )
+        first_c_model = _fresh_classifier(self._learner_template, schema)
+        _ = _snapshot_classifier(first_c_model)
+        self.c: _LocalLearner = _LocalLearner(first_c_model, created_at=0)
         self.b: _LocalLearner | None = _LocalLearner(
             _fresh_classifier(self._learner_template, schema), created_at=0
         )
@@ -805,6 +1007,15 @@ class GroCH(Classifier):
 
         if pre_training_data:
             self.pre_populate(pre_training_data)
+            if (
+                self.distance_metric == "Mahalanobis"
+                and self.number_of_matrices == "1 matrix only"
+                and self._inv_cov is None
+            ):
+                raise ValueError(
+                    "pre_training_data must contain at least 2 finite instances to "
+                    "estimate covariance for Mahalanobis '1 matrix only'."
+                )
             self._active_distillator = self._create_distillator()
 
     def __str__(self) -> str:
@@ -812,7 +1023,7 @@ class GroCH(Classifier):
         return "GroCH"
 
     def __getstate__(self) -> dict[str, Any]:
-        """Serialize GroCH without non-serializable Java InstanceExample wrappers in ``W``."""
+        """Serialize GroCH without non-serializable Java InstanceExample wrappers."""
         state = self.__dict__.copy()
         w = state.get("W")
         if w is not None:
@@ -823,7 +1034,7 @@ class GroCH(Classifier):
         return state
 
     def __setstate__(self, state: dict[str, Any]) -> None:
-        """Restore GroCH state and reconstruct warning-window ``LabeledInstance`` entries."""
+        """Restore GroCH state and reconstruct ``LabeledInstance`` buffers."""
         serialized_w = state.pop("_serialized_W", None)
         self.__dict__.update(state)
         if serialized_w is not None:
@@ -832,9 +1043,81 @@ class GroCH(Classifier):
                 for x_raw, y_idx in serialized_w
             ]
 
+    def __deepcopy__(self, memo: dict[int, Any]) -> GroCH:
+        """Return an independent deep copy without calling ``deepcopy`` on MOA objects."""
+        if id(self) in memo:
+            return memo[id(self)]
+
+        cloned = type(self).__new__(type(self))
+        memo[id(self)] = cloned
+        memo[id(self.schema)] = self.schema
+
+        cloned_drift = _clone_detector(self.drift_detector)
+        cloned_drift_tmpl = _capture_detector_java_template(cloned_drift)
+        if self._warning_detector is self._drift_detector:
+            cloned_warn = cloned_drift
+            cloned_warn_tmpl = None
+        else:
+            cloned_warn = _clone_detector(self._warning_detector)
+            cloned_warn_tmpl = _capture_detector_java_template(cloned_warn)
+
+        special: dict[str, Any] = {
+            "schema": self.schema,
+            "_params": dict(self._params) if hasattr(self, "_params") else {},
+            "_learner_template": (
+                self._learner_template
+                if (
+                    callable(self._learner_template)
+                    and not isinstance(self._learner_template, Classifier)
+                )
+                else _fresh_classifier(self._learner_template, self.schema)
+            ),
+            "_topology_template": (
+                _fresh_clusterer(self._topology_template, self.schema)
+                if self._topology_template is not None
+                else None
+            ),
+            "drift_detector": cloned_drift,
+            "_drift_detector": cloned_drift,
+            "_drift_java_template": cloned_drift_tmpl,
+            "warning_detector": cloned_warn,
+            "_warning_detector": cloned_warn,
+            "_warning_java_template": cloned_warn_tmpl,
+            "events": Dispatcher(emits=self.emits),
+            "W": (
+                [
+                    (
+                        LabeledInstance.from_array(
+                            self.schema, x_raw.copy(), int(inst.y_index)
+                        ),
+                        x_raw.copy(),
+                    )
+                    for inst, x_raw in self.W
+                ]
+                if self.W is not None
+                else None
+            ),
+        }
+
+        for key, val in self.__dict__.items():
+            if key in special:
+                if key == "_params" and not hasattr(self, "_params"):
+                    continue
+                setattr(cloned, key, special[key])
+            else:
+                setattr(cloned, key, copy.deepcopy(val, memo))
+        return cloned
+
+    def clone(self) -> GroCH:
+        """Return an independent deep copy of this GroCH instance."""
+        return copy.deepcopy(self)
+
     def _log(self, msg: str, level: int = 1) -> None:
         if self.console_log_level >= level:
-            print(f"[GroCH t={self.n_samples_seen}] {msg}", flush=True)
+            if level <= 1:
+                logger.info("[GroCH t=%d] %s", self.n_samples_seen, msg)
+            else:
+                logger.debug("[GroCH t=%d] %s", self.n_samples_seen, msg)
 
     @staticmethod
     def _window_error(
@@ -852,19 +1135,16 @@ class GroCH(Classifier):
     def _create_distillator(self) -> _TopologyDistillator:
         if self._topology_template is not None:
             clusterer = _fresh_clusterer(self._topology_template, self.schema)
-            if isinstance(clusterer, GNG) and self._inv_cov is not None:
-                clusterer.dist_metric = self.gng_dist_metric.lower()
-                clusterer.inv_cov = self._inv_cov
             return _TopologyDistillator(
                 clusterer=clusterer,
                 schema=self.schema,
                 feature_subset=self.feature_subset,
                 include_target=self.include_target_in_topology,
                 train_online=self.train_topology_online,
+                max_buffer_size=self.max_topology_buffer,
             )
 
-        gng = GNG(
-            schema=self.schema,
+        gng = _GNG(
             eps_b=self.gng_eps_b,
             eps_n=self.gng_eps_n,
             max_age=self.gng_max_age,
@@ -881,6 +1161,7 @@ class GroCH(Classifier):
             feature_subset=self.feature_subset,
             include_target=self.include_target_in_topology,
             train_online=self.train_topology_online,
+            max_buffer_size=self.max_topology_buffer,
         )
 
     def _compute_mahalanobis_params(
@@ -904,7 +1185,8 @@ class GroCH(Classifier):
                     else:
                         target_val = float(round(raw_inst.y_value))
                     vec = np.append(vec, target_val)
-                rows.append(vec)
+                if np.all(np.isfinite(vec)):
+                    rows.append(vec)
 
         if len(rows) <= 1:
             return
@@ -1194,7 +1476,8 @@ class GroCH(Classifier):
                 or len(self.W) < 1
                 or self.always_reset_warning_at_early_drift
             ):
-                self._start_warning_window()
+                if self.W is None or self.always_reset_warning_at_early_drift:
+                    self._start_warning_window()
                 assert self.b is not None
                 self.b.train(instance)
             elif self.b is None:
@@ -1253,7 +1536,12 @@ class GroCH(Classifier):
                 was_false_alarm,
                 best_gh_idx,
                 active_improves_retrieved,
-            ) = self._select_drift(self.c, self.b, gh_models, gh_prototypes)
+            ) = self._select_drift(
+                self.c,
+                self.b,
+                gh_models,
+                gh_prototypes,
+            )
             self.last_drift_at = self.n_samples_seen
             self.last_drift_was_false_alarm = was_false_alarm
             self.last_drift_was_early = is_early_drift
@@ -1370,6 +1658,68 @@ class GroCH(Classifier):
                 self.b = None
             else:
                 self._log("FALSE ALARM ON DRIFT SIGNAL - RETAINING WARNING WINDOW")
+        elif not self._drift_has_warning_zone:
+            if self.b is not None:
+                if (
+                    self.W is not None
+                    and len(self.W) == 0
+                    and not self.train_after_drift_evaluation
+                    and self.train_on_warn
+                ):
+                    self.b.train(instance)
+                new_learner = self.b.clone()
+            else:
+                new_learner = _LocalLearner(
+                    _fresh_classifier(self._learner_template, self.schema),
+                    created_at=self.n_samples_seen,
+                )
+                if not self.train_after_drift_evaluation:
+                    new_learner.train(instance)
+
+            self.GH = None
+            self.last_drift_at = self.n_samples_seen
+            self.last_drift_was_false_alarm = False
+            self.last_drift_was_early = True
+            self.last_drift_was_historical = False
+            self.last_drift_retrieved_group = None
+            self.detection_index.append(self.n_samples_seen)
+            self._log("DRIFT TO BKG MODEL (Early drift on warning-less detector)")
+            self.events.notify(
+                GroCHDriftEvent(
+                    instance_index=self.n_samples_seen,
+                    event_type="DRIFT TO BKG MODEL",
+                    ch_size=len(self.CH),
+                    group_id=None,
+                    details={
+                        "is_early": True,
+                        "was_false_alarm": False,
+                        "was_historical": False,
+                        "retrieved_group": None,
+                    },
+                )
+            )
+            should_insert = bool(self.insert_on_early_drift)
+            self.last_drift_was_inserted = should_insert
+            if should_insert:
+                self._insert_into_ch(
+                    check_error_improvement=True,
+                    active_improves_retrieved=False,
+                )
+
+            self.c = new_learner
+            self.c.instances_trained = 0
+            self.c.usage = 0
+            self.c.cum_evaluated = 0
+            self.c.cum_correct = 0
+            self._c_temp = None
+            self._active_distillator = self._create_distillator()
+            if self.W is not None:
+                for w_inst, x_raw in self.W:
+                    self._active_distillator.learn_vector(x_raw, w_inst.y_index)
+                self._active_distillator.train_from_buffer()
+            self.W = None
+            self._clear_window_results()
+            self.b = None
         else:
             self._log("FALSE ALARM ON DRIFT SIGNAL")
             self._log("EARLY_DRIFT_1 - NOT ENOUGH EXAMPLES DURING WARNING")
@@ -1453,9 +1803,10 @@ class GroCH(Classifier):
             self.c.train(instance)
 
         y_pred = int(self.c.predict(instance))
-        drift_input = int(int(instance.y_index) != y_pred)
+        is_err = int(int(instance.y_index) != y_pred)
+        drift_input = float(is_err)
         self.c.cum_evaluated += 1
-        self.c.cum_correct += 1 - drift_input
+        self.c.cum_correct += 1 - is_err
 
         if self.W is not None and self.b is not None:
             self._update_weights(instance)
@@ -1484,7 +1835,7 @@ class GroCH(Classifier):
             warn_zone_flag = bool(self._warning_detector.detected_warning())
             warn_change_flag = bool(self._warning_detector.detected_change())
             is_warning_zone = warn_zone_flag or warn_change_flag
-            is_warn_edge = warn_change_flag or (
+            is_warn_edge = (warn_change_flag and self.W is None) or (
                 (not was_warning_zone) and warn_zone_flag
             )
         else:
@@ -1545,7 +1896,10 @@ class GroCH(Classifier):
             )
             if self.include_target_in_topology:
                 vec = np.append(vec, float(w_inst.y_index))
-            rows.append(vec)
+            if np.all(np.isfinite(vec)):
+                rows.append(vec)
+        if not rows:
+            return np.zeros((0, 0), dtype=np.float64)
         return np.asarray(rows, dtype=np.float64)
 
     def _mean_nn_dist(
@@ -1749,6 +2103,8 @@ class GroCH(Classifier):
         b: _LocalLearner,
         gh_models: list[_LocalLearner],
         gh_prototypes: np.ndarray,
+        *,
+        allow_false_alarm: bool = True,
     ) -> tuple[_LocalLearner, np.ndarray, bool, int | None, bool]:
         err_c = self._window_error(c, fallback_cum=self.active_better_when_bkg_nan)
         err_b = self._window_error(b, fallback_cum=False)
@@ -1804,7 +2160,7 @@ class GroCH(Classifier):
                     )
 
         empty_protos = np.zeros((0, 0), dtype=np.float64)
-        if active_improves_bkg:
+        if allow_false_alarm and active_improves_bkg:
             active_improves_recurring = (
                 active_improves_retrieved if has_recurring else True
             )
@@ -1832,8 +2188,8 @@ class GroCH(Classifier):
             has_recurring
             and best_idx is not None
             and (not np.isnan(best_gh_err))
-            and (not np.isnan(err_b))
-            and (best_gh_err <= err_b)
+            and (np.isnan(err_b) or best_gh_err <= err_b)
+            and (allow_false_alarm or not active_improves_retrieved)
         )
         if ch_improves_bkg and best_idx is not None:
             self._log(

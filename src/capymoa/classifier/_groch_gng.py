@@ -1,24 +1,17 @@
-# Licensed under the Apache License, Version 2.0 (the "License");
-# you may not use this file except in compliance with the License.
-# You may obtain a copy of the License at
-#
-#     http://www.apache.org/licenses/LICENSE-2.0
-#
-# Unless required by applicable law or agreed to in writing, software
-# distributed under the License is distributed on an "AS IS" BASIS,
-# WITHOUT WARRANTIES OR CONDITIONS OF ANY KIND, either express or implied.
-# See the License for the specific language governing permissions and
-# limitations under the License.
+"""Internal Growing Neural Gas (GNG) topology learner for GroCH.
+
+Implements Fritzke's (1995) Growing Neural Gas topology summarization and
+Mahalanobis prototype distances used internally by :class:`~capymoa.classifier.GroCH`.
+
+Author and developer: Andrés L. Suárez-Cetrulo.
+"""
 
 from __future__ import annotations
 
 from collections.abc import Callable, Sequence
+from typing import Any
 
 import numpy as np
-
-from capymoa.base import Clusterer, ClusteringResult
-from capymoa.core import Instance
-from capymoa.stream import Schema
 
 
 def _safe_inv(matrix: np.ndarray) -> np.ndarray:
@@ -133,69 +126,34 @@ class _Unit:
         return [e.p0 if e.p0 is not self else e.p1 for e in self.neighbors]
 
 
-class GNG(Clusterer):
-    """Growing Neural Gas (Fritzke, 1995) incremental topology clusterer.
+class _GNG:
+    """Internal Growing Neural Gas (Fritzke, 1995) topology learner for GroCH.
 
-    Growing Neural Gas [#0]_ learns an undirected topological graph of prototype
-    units that adapts incrementally to the data distribution, inserting new
-    units in regions of highest accumulated error and pruning aged edges and
-    isolated units.
-
-    >>> from capymoa.cluster import GNG
-    >>> from capymoa.cluster.evaluate import ClusteringEvaluator
-    >>> from capymoa.datasets import ElectricityTiny
-    >>>
-    >>> stream = ElectricityTiny()
-    >>> clusterer = GNG(schema=stream.get_schema(), lambda_=5, max_age=50)
-    >>> evaluator = ClusteringEvaluator(update_interval=50)
-    >>> for _ in range(100):
-    ...     inst = stream.next_instance()
-    ...     clusterer.train(inst)
-    ...     evaluator.update(clusterer)
-    >>> clusterer.n_clusters >= 2
-    True
-
-    .. [#0] Fritzke, B. (1995). A growing neural gas network learns topologies.
-             Advances in Neural Information Processing Systems 7 (NIPS 1994),
-             pp. 625-632.
+    Reference:
+    ----------
+    Fritzke, B. (1995). A growing neural gas network learns topologies.
+    Advances in Neural Information Processing Systems 7 (NIPS 1994), 625-632.
     """
 
     def __init__(
         self,
-        schema: Schema | None = None,
         eps_b: float = 0.2,
         eps_n: float = 0.006,
         max_age: int = 200,
         lambda_: int = 5,
         alpha: float = 0.5,
         d: float = 0.995,
-        max_nodes: int | None = None,
+        max_nodes: int | None = 300,
         dist_metric: str = "euclidean",
         inv_cov: np.ndarray | None = None,
         distance_func: Callable[[np.ndarray, np.ndarray], float] | None = None,
-        random_seed: int | None = None,
     ) -> None:
-        """Initialize a Growing Neural Gas (GNG) clusterer.
-
-        :param schema: Optional stream schema; if ``None``, ``GNG`` can still be
-            used directly with :meth:`learn_array`.
-        :param eps_b: Learning rate for moving the winning unit towards the input.
-        :param eps_n: Learning rate for moving direct neighbors of the winning unit.
-        :param max_age: Maximum edge age before pruning.
-        :param lambda_: Number of samples between new unit insertions.
-        :param alpha: Error reduction factor applied to ``q`` and ``f`` on insertion.
-        :param d: Global multiplicative error decay factor applied each step.
-        :param max_nodes: Optional maximum number of prototype units.
-        :param dist_metric: Distance metric (``"euclidean"`` or ``"mahalanobis"``).
-        :param inv_cov: Optional precision matrix for Mahalanobis distance.
-        :param distance_func: Optional custom distance callable ``(a, b) -> float``.
-        :param random_seed: Optional random seed for CapyMOA ``Clusterer`` compatibility.
-        """
-        if schema is not None:
-            super().__init__(schema=schema, random_seed=random_seed)
-        else:
-            self.schema = None  # type: ignore[assignment]
-            self._init_seed(random_seed)
+        if lambda_ < 1:
+            raise ValueError(f"lambda_ must be >= 1, got {lambda_}.")
+        if max_age < 1:
+            raise ValueError(f"max_age must be >= 1, got {max_age}.")
+        if max_nodes is not None and max_nodes < 2:
+            raise ValueError(f"max_nodes must be >= 2 or None, got {max_nodes}.")
 
         self.eps_b = eps_b
         self.eps_n = eps_n
@@ -215,63 +173,97 @@ class GNG(Clusterer):
         self.n_samples_seen: int = 0
         self.n_prototypes_created: int = 0
 
-    def __str__(self) -> str:
-        """Return the clusterer display name."""
-        return "GNG"
-
-    def __setstate__(self, state: dict[str, object]) -> None:
-        """Restore GNG state and rebind unit weight views to the contiguous ``_W`` buffer."""
-        self.__dict__.update(state)
+    def __getstate__(self) -> dict[str, Any]:
+        """Serialize GNG topology as flat arrays and index-pair edges without graph cycles."""
+        n_u = len(self._units)
         for i, u in enumerate(self._units):
             u.slot = i
+
+        edge_id_to_idx: dict[int, int] = {}
+        edges: list[tuple[int, int, int]] = []
+        unit_neighbor_edges: list[list[int]] = []
+        for u in self._units:
+            nbr_indices: list[int] = []
+            for e in u.neighbors:
+                eid = id(e)
+                e_idx = edge_id_to_idx.get(eid)
+                if e_idx is None:
+                    e_idx = len(edges)
+                    edge_id_to_idx[eid] = e_idx
+                    edges.append((int(e.p0.slot), int(e.p1.slot), int(e.age)))
+                nbr_indices.append(e_idx)
+            unit_neighbor_edges.append(nbr_indices)
+
+        return {
+            "eps_b": self.eps_b,
+            "eps_n": self.eps_n,
+            "max_age": self.max_age,
+            "lambda_": self.lambda_,
+            "alpha": self.alpha,
+            "d": self.d,
+            "max_nodes": self.max_nodes,
+            "dist_metric": self.dist_metric,
+            "inv_cov": self.inv_cov.copy() if self.inv_cov is not None else None,
+            "distance_func": self.distance_func,
+            "_next_id": self._next_id,
+            "n_samples_seen": self.n_samples_seen,
+            "n_prototypes_created": self.n_prototypes_created,
+            "_dim": int(self._W.shape[1]),
+            "_W_active": self._W[:n_u].copy(),
+            "_errs_active": self._errs[:n_u].copy(),
+            "unit_ids": [int(u.id) for u in self._units],
+            "edges": edges,
+            "unit_neighbor_edges": unit_neighbor_edges,
+        }
+
+    def __setstate__(self, state: dict[str, Any]) -> None:
+        """Restore GNG state iteratively from flat arrays and index-pair edges."""
+        self.eps_b = float(state["eps_b"])
+        self.eps_n = float(state["eps_n"])
+        self.max_age = int(state["max_age"])
+        self.lambda_ = int(state["lambda_"])
+        self.alpha = float(state["alpha"])
+        self.d = float(state["d"])
+        self.max_nodes = state["max_nodes"]
+        self.dist_metric = str(state["dist_metric"])
+        self.inv_cov = state["inv_cov"]
+        self.distance_func = state["distance_func"]
+        self._next_id = int(state["_next_id"])
+        self.n_samples_seen = int(state["n_samples_seen"])
+        self.n_prototypes_created = int(state["n_prototypes_created"])
+
+        unit_ids: list[int] = state["unit_ids"]
+        w_active: np.ndarray = state["_W_active"]
+        errs_active: np.ndarray = state["_errs_active"]
+        dim = int(state["_dim"])
+        n_u = len(unit_ids)
+        cap = max(64, n_u)
+        self._W = np.empty((cap, dim), dtype=np.float64)
+        self._errs = np.empty(cap, dtype=np.float64)
+        if n_u > 0:
+            self._W[:n_u] = w_active
+            self._errs[:n_u] = errs_active
+
+        self._units = []
+        for i, uid in enumerate(unit_ids):
+            u = _Unit(uid, self._W[i], slot=i)
             u.w = self._W[i]
+            u.error = float(self._errs[i])
+            self._units.append(u)
 
-    def train(self, instance: Instance) -> None:
-        """Update the GNG topology with a single CapyMOA instance.
+        edges: list[tuple[int, int, int]] = state["edges"]
+        edge_objs = [
+            _Edge(self._units[p0], self._units[p1], age=age) for p0, p1, age in edges
+        ]
+        unit_neighbor_edges: list[list[int]] = state["unit_neighbor_edges"]
+        for i, nbr_indices in enumerate(unit_neighbor_edges):
+            self._units[i].neighbors = [edge_objs[e_idx] for e_idx in nbr_indices]
 
-        :param instance: Input instance from the data stream.
-        """
-        self.learn_array(instance.x)
-
-    def implements_micro_clusters(self) -> bool:
-        """Return whether GNG exposes micro-clusters (prototypes)."""
-        return True
-
-    def implements_macro_clusters(self) -> bool:
-        """Return whether GNG produces macro-clusters."""
-        return False
-
-    def _get_micro_clusters_centers(self) -> list[np.ndarray]:
-        n_u = len(self._units)
-        return [self._W[i].copy() for i in range(n_u)]
-
-    def _get_micro_clusters_radii(self) -> list[float]:
-        return [0.0] * len(self._units)
-
-    def _get_micro_clusters_weights(self) -> list[float]:
-        return [1.0] * len(self._units)
-
-    def _get_clusters_centers(self) -> list[np.ndarray]:
-        return []
-
-    def _get_clusters_radii(self) -> list[float]:
-        return []
-
-    def _get_clusters_weights(self) -> list[float]:
-        return []
-
-    def get_micro_clustering_result(self) -> ClusteringResult:
-        """Return current GNG prototypes as a :class:`~capymoa.base.ClusteringResult`."""
-        return ClusteringResult(
-            centers=self._get_micro_clusters_centers(),
-            weights=self._get_micro_clusters_weights(),
-            radii=self._get_micro_clusters_radii(),
-            ids=[u.id for u in self._units],
-        )
-
-    def get_clustering_result(self) -> ClusteringResult:
-        """Return empty macro-clustering result (GNG produces micro-clusters)."""
-        return ClusteringResult(centers=[], weights=[], radii=[], ids=[])
+    def __deepcopy__(self, memo: dict[int, Any]) -> _GNG:
+        """Return an iterative deep copy without traversing cyclic unit-edge references."""
+        cloned = self.clone()
+        memo[id(self)] = cloned
+        return cloned
 
     def _ensure_cap(self, n_req: int, dim: int) -> None:
         n_cur = len(self._units)
@@ -315,14 +307,13 @@ class GNG(Clusterer):
             return float(np.sqrt(np.maximum(0.0, np.dot(diff, diff))))
         return _mahalanobis_distance(w1, w2, self.inv_cov)
 
-    def learn_array(self, pattern: np.ndarray | Sequence[float]) -> GNG:
-        """Update the GNG topology with a 1D numeric vector.
-
-        :param pattern: 1D numeric feature vector.
-        :return: Self for chaining.
-        """
-        self.n_samples_seen += 1
+    def learn_array(self, pattern: np.ndarray | Sequence[float]) -> _GNG:
+        """Update the GNG topology with a 1D finite numeric vector."""
         vec = np.asarray(pattern, dtype=np.float64)
+        if vec.ndim != 1 or vec.size == 0 or not np.all(np.isfinite(vec)):
+            return self
+
+        self.n_samples_seen += 1
         n_u = len(self._units)
         dim = vec.shape[0]
         if n_u < 2:
@@ -472,23 +463,22 @@ class GNG(Clusterer):
         return self
 
     @property
-    def n_clusters(self) -> int:
+    def n_units(self) -> int:
         """Return the number of active prototype units."""
         return len(self._units)
 
     @property
     def prototypes_array(self) -> np.ndarray:
-        """Dense 2D numpy.ndarray of current unit weight vectors."""
+        """Return a dense 2D array of current unit weight vectors."""
         n_u = len(self._units)
         if n_u == 0:
             dim = self._W.shape[1]
             return np.zeros((0, dim), dtype=np.float64)
         return self._W[:n_u].copy()
 
-    def clone(self) -> GNG:
-        """Return a deep copy preserving the graph topology and contiguous buffers."""
-        new_gng = GNG(
-            schema=self.schema,
+    def clone(self) -> _GNG:
+        """Return an iterative deep copy preserving graph topology and contiguous buffers."""
+        new_gng = _GNG(
             eps_b=self.eps_b,
             eps_n=self.eps_n,
             max_age=self.max_age,
@@ -499,7 +489,6 @@ class GNG(Clusterer):
             dist_metric=self.dist_metric,
             inv_cov=self.inv_cov.copy() if self.inv_cov is not None else None,
             distance_func=self.distance_func,
-            random_seed=self.random_seed,
         )
         new_gng._next_id = self._next_id
         new_gng.n_samples_seen = self.n_samples_seen
