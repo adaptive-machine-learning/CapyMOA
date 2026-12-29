@@ -5,6 +5,8 @@ from collections import OrderedDict
 from collections.abc import Callable
 from typing import Any, NamedTuple, Protocol
 
+import numpy as np
+
 from capymoa.base import Classifier, Regressor
 from capymoa.base._seed import resolve_seed
 from capymoa.core import (
@@ -97,6 +99,19 @@ class ClassifierPipelineElement(PipelineElement):
     def _predict_now(self, instance: Instance) -> Any:
         """Ask the learner again, for an instance the pipeline predicted for."""
         return self.learner.predict(instance)
+
+    def _predict_with_proba(
+        self, instance: Instance
+    ) -> tuple[Any, LabelProbabilities | None]:
+        """Return the learner's prediction, and its probabilities if it used them.
+
+        A classifier that keeps the default ``predict`` picks the class with
+        the highest probability, so its probabilities can be reused.
+        """
+        if type(self.learner).predict is Classifier.predict:
+            proba = self.learner.predict_proba(instance)
+            return int(np.argmax(proba)), proba
+        return self.learner.predict(instance), None
 
     def predict_proba(self, instance: Instance) -> LabelProbabilities:
         """Return the learner's class probabilities for an instance.
@@ -387,7 +402,21 @@ def _contains_classifier(pipeline: Any) -> bool:
     )
 
 
-def _current_prediction(steps: list[_Step], prediction: Any) -> Any:
+#: The learners asked in one call: the position of each learner's step, and
+#: its probabilities if it gave them.
+_Asked = dict[int, Any]
+
+
+def _ask(element: Any, instance: Instance, position: int, asked: _Asked) -> Any:
+    """Ask a learner for its prediction, and record that it was asked."""
+    if hasattr(element, "_predict_with_proba"):
+        prediction, asked[position] = element._predict_with_proba(instance)
+    else:
+        prediction, asked[position] = element._predict_now(instance), None
+    return prediction
+
+
+def _current_prediction(steps: list[_Step], prediction: Any, asked: _Asked) -> Any:
     """Return what the learner that gave ``prediction`` predicts now.
 
     ``prediction`` is returned unchanged if it cannot be asked again.
@@ -395,8 +424,7 @@ def _current_prediction(steps: list[_Step], prediction: Any) -> Any:
     source = _prediction_source(steps)
     if source is None:
         return prediction
-    step = steps[source]
-    return step.element._predict_now(step.instance)  # type: ignore[attr-defined]
+    return _ask(steps[source].element, steps[source].instance, source, asked)
 
 
 class _Replay:
@@ -483,7 +511,7 @@ class BasePipeline(PipelineElement):
 
     Predicting again for a waiting instance asks the learner again, so
     ``predict`` and ``predict_proba`` follow the learner as it is now. Drift
-    detectors saw only the first prediction.
+    detectors saw only the first prediction. One call asks each learner once.
 
     The pipeline recognises an instance by its feature values, so the label
     may arrive later, on a different object. Two instances with the same
@@ -506,8 +534,12 @@ class BasePipeline(PipelineElement):
     overriding ``pass_forward`` changes how it trains, and overriding
     ``pass_forward_predict`` changes how it predicts. A nested pipeline that
     overrides ``pass_forward_predict`` hides its elements, so
-    ``predict_proba`` raises if the last classifier is inside it. Custom
-    elements have two costs:
+    ``predict_proba`` raises if the last classifier is inside it. A
+    :class:`ClassifierPipeline` or :class:`RegressorPipeline` subclass that
+    overrides one of these methods keeps it too: ``predict`` or ``train``
+    calls the override, without remembering the work, and ``predict_proba``
+    raises if it overrides ``pass_forward_predict``. Custom elements have two
+    costs:
 
     * The steps after a custom element are processed again when the pipeline
       trains, so they see a predicted instance twice, even if the custom
@@ -751,27 +783,33 @@ class BasePipeline(PipelineElement):
         instance: Instance,
         prediction: Any,
         steps: list[_Step],
-        replay: _Replay | None = None,
+        replay: _Replay | None,
+        asked: _Asked,
     ) -> tuple[Instance, Any]:
         """Predict as :meth:`pass_forward_predict` does, recording each step.
 
         A nested pipeline records its steps in the same list. With ``replay``,
         steps recorded earlier are reused while they match, and the rest is
         processed as new. The first new step gets the learner's current
-        prediction, not the recorded one.
+        prediction, not the recorded one. ``asked`` records each learner
+        asked, so the call does not ask it again.
         """
         inst = instance
         pred = prediction
         for element in self.elements:
-            if _kind(element).enter_predict:
-                inst, pred = element._predict_steps(inst, pred, steps, replay)  # type: ignore[attr-defined]
+            kind = _kind(element)
+            if kind.enter_predict:
+                inst, pred = element._predict_steps(inst, pred, steps, replay, asked)  # type: ignore[attr-defined]
                 continue
             step = None if replay is None else replay.next_for(element)
             if step is None:
                 if replay is not None and not replay.refreshed:
                     replay.refreshed = True
-                    pred = _current_prediction(steps, pred)
-                inst, pred = element.pass_forward_predict(inst, pred)
+                    pred = _current_prediction(steps, pred, asked)
+                if kind.built_in_predict and hasattr(element, "_predict_now"):
+                    pred = _ask(element, inst, len(steps), asked)
+                else:
+                    inst, pred = element.pass_forward_predict(inst, pred)
                 step = _Step(element, inst, pred)
             else:
                 inst, pred = step.instance, step.prediction
@@ -811,59 +849,59 @@ class BasePipeline(PipelineElement):
             inst = step.instance
         return inst
 
-    def _entry(self, instance: Instance) -> tuple[_Entry, bool]:
+    def _entry(self, instance: Instance) -> tuple[_Entry, _Asked]:
         """Return the work done to predict for an instance, doing it if needed.
 
-        Also returns whether the learner's prediction was made just now. If a
-        pipeline changed while the instance waited, the steps that still
-        match are kept and the rest is done again.
+        Also returns the learners asked just now. If a pipeline changed while
+        the instance waited, the steps that still match are kept and the rest
+        is done again.
         """
         key = _key(instance)
         entry = self._pending.get(key)
         if entry is not None and entry.changes == BasePipeline._changes:
-            return entry, False
+            return entry, {}
         steps: list[_Step] = []
+        asked: _Asked = {}
         if entry is None:
-            _inst, pred = self._predict_steps(instance, None, steps)
+            _inst, pred = self._predict_steps(instance, None, steps, None, asked)
         else:
             # A pipeline changed while the instance waited. Reuse the steps
             # that still match and process the rest as new.
             instance = entry.instance
             _inst, pred = self._predict_steps(
-                instance, None, steps, _Replay(entry.steps)
+                instance, None, steps, _Replay(entry.steps), asked
             )
         source = _prediction_source(steps)
-        if entry is None:
-            new = True
-        else:
-            # New if the learner's step was just redone, so it is not asked twice.
-            reused = 0
-            for step, old in zip(steps, entry.steps):
-                if step is not old:
-                    break
-                reused += 1
-            new = source is not None and source >= reused
         entry = _Entry(instance, pred, steps, source, BasePipeline._changes)
         self._pending[key] = entry
         while len(self._pending) > self.max_pending:
             self._pending.popitem(last=False)
-        return entry, new
+        return entry, asked
 
     def _predict(self, instance: Instance) -> Any:
         """Return the prediction for an instance, asking the learner again if needed.
 
         An instance seen before is not processed again, but its learner is
-        asked again, so the prediction follows the learner as it is now.
+        asked again, so the prediction follows the learner as it is now. A
+        pipeline that overrides ``pass_forward_predict`` calls it instead.
         """
-        entry, new = self._entry(instance)
-        if new or entry.source is None:
+        if not _kind(self).enter_predict:
+            return self.pass_forward_predict(instance)[1]
+        entry, asked = self._entry(instance)
+        if entry.source is None or entry.source in asked:
             return entry.prediction
         step = entry.steps[entry.source]
         return step.element._predict_now(step.instance)  # type: ignore[attr-defined]
 
     def _train(self, instance: Instance) -> None:
-        """Train on an instance, reusing the work done to predict for it."""
+        """Train on an instance, reusing the work done to predict for it.
+
+        A pipeline that overrides ``pass_forward`` calls it instead.
+        """
         entry = self._pending.pop(_key(instance), None)
+        if not _kind(self).enter_train:
+            self.pass_forward(instance)
+            return
         if entry is None:
             steps = []
         elif entry.instance is instance:
@@ -935,25 +973,37 @@ class ClassifierPipeline(BasePipeline, Classifier):
 
         Calling both :meth:`predict` and this method for the same instance
         processes it once, so each transformer and drift detector sees it once.
-        The last classifier is asked each time. If a custom element comes after
-        it, the result can differ from :meth:`predict`. See
-        :class:`BasePipeline`.
+        The last classifier is asked each time, but only once per call: if it
+        keeps the default ``predict``, the probabilities it gave to predict
+        are reused. If a custom element comes after it, the result can differ
+        from :meth:`predict`. See :class:`BasePipeline`.
 
         :param instance: Instance to classify.
         :returns: One probability per class.
-        :raises ValueError: If the pipeline has no classifier, or the last one
-            is inside a pipeline that overrides ``pass_forward_predict``.
+        :raises ValueError: If the pipeline has no classifier, overrides
+            ``pass_forward_predict``, or the last classifier is inside a
+            pipeline that overrides it.
         """
-        entry, _new = self._entry(instance)
-        for step in reversed(entry.steps):
+        if not _kind(self).enter_predict:
+            raise ValueError(
+                "Cannot reach the last classifier: this pipeline overrides "
+                "pass_forward_predict."
+            )
+        entry, asked = self._entry(instance)
+        for i in range(len(entry.steps) - 1, -1, -1):
+            step = entry.steps[i]
             if isinstance(step.element, ClassifierPipelineElement):
-                return step.element.predict_proba(step.instance)
+                proba = asked.get(i)
+                if proba is None:
+                    proba = step.element.predict_proba(step.instance)
+                return proba
             if isinstance(step.element, BasePipeline) and _contains_classifier(
                 step.element
             ):
                 raise ValueError(
-                    "Cannot reach the last classifier: it is inside a pipeline "
-                    "that overrides pass_forward_predict."
+                    "Cannot reach the last classifier: it is inside "
+                    f"{type(step.element).__name__}, which overrides "
+                    "pass_forward_predict."
                 )
         raise ValueError("This pipeline has no classifier to predict with.")
 

@@ -24,13 +24,14 @@ from moa.streams.filters import (
 )
 
 from capymoa.anomaly import HalfSpaceTrees
-from capymoa.base import Classifier
+from capymoa.base import Classifier, Regressor
 from capymoa.classifier import HoeffdingTree, OnlineBagging, evaluate_classifier
 from capymoa.classifier.evaluate import ClassificationEvaluator
 from capymoa.core import Instance, LabeledInstance, RegressionInstance
 from capymoa.datasets import CovtypeTiny, ElectricityTiny, FriedTiny
 from capymoa.drift.detectors import ADWIN
 from capymoa.regressor import AdaptiveRandomForestRegressor
+from capymoa.stream import Schema
 from capymoa.stream.preprocessing import (
     BasePipeline,
     ClassifierPipeline,
@@ -596,7 +597,7 @@ class _ShiftWhenPredicting(TransformerPipelineElement):
 
 
 @pytest.mark.parametrize("subclass", [False, True])
-def test_predict_proba_rejects_a_custom_element_before_a_classifier(elec, subclass):
+def test_predict_proba_passes_through_custom_elements(elec, subclass):
     schema = elec.get_schema()
     if subclass:
         step = _ShiftWhenPredicting(_Identity(schema))
@@ -604,19 +605,21 @@ def test_predict_proba_rejects_a_custom_element_before_a_classifier(elec, subcla
         step = _AddToFirstFeature(schema, 100)
     classifier = _RecordingClassifier(schema)
     pipeline = ClassifierPipeline([step]).add_classifier(classifier)
-    with pytest.raises(ValueError, match="pass_forward_predict"):
-        pipeline.predict_proba(elec.next_instance())
-    assert classifier.seen == []
+    instance = elec.next_instance()
+    pipeline.predict(instance)
+    pipeline.predict_proba(instance)
+    by_predict, by_proba = classifier.seen
+    assert by_predict[0] == by_proba[0] == instance.x[0] + 100
 
 
-def test_predict_proba_rejects_a_custom_element_in_a_nested_pipeline(elec):
+def test_predict_proba_passes_through_a_custom_element_in_a_nested_pipeline(elec):
     schema = elec.get_schema()
     inner = BasePipeline().add_pipeline_element(_AddToFirstFeature(schema, 100))
     classifier = _RecordingClassifier(schema)
     pipeline = ClassifierPipeline([inner]).add_classifier(classifier)
-    with pytest.raises(ValueError, match="_AddToFirstFeature comes before it"):
-        pipeline.predict_proba(elec.next_instance())
-    assert classifier.seen == []
+    instance = elec.next_instance()
+    pipeline.predict_proba(instance)
+    assert [seen[0] for seen in classifier.seen] == [instance.x[0] + 100] * 2
 
 
 class _FixedClassifier(Classifier):
@@ -683,10 +686,11 @@ def test_predict_proba_raises_when_the_last_classifier_is_hidden(elec):
         .add_classifier(_FixedClassifier(schema, 0))
         .add_pipeline_element(hidden)
     )
-    with pytest.raises(
-        ValueError, match="_PredictingOverride comes before it or contains"
-    ):
+    with pytest.raises(ValueError, match="inside _PredictingOverride"):
         pipeline.predict_proba(elec.next_instance())
+    # A classifier after it gives the probabilities.
+    pipeline.add_classifier(_FixedClassifier(schema, 1))
+    np.testing.assert_array_equal(pipeline.predict_proba(elec.next_instance()), [0, 1])
 
 
 class _ShiftClassifierElement(ClassifierPipelineElement):
@@ -700,18 +704,71 @@ class _ShiftClassifierElement(ClassifierPipelineElement):
         return moved, prediction
 
 
+class _ShiftWhenPredictedOne:
+    """A custom element that adds 100 to the first feature if the prediction is 1."""
+
+    def __init__(self, schema):
+        self.schema = schema
+        self.predictions = []
+
+    def pass_forward(self, instance):
+        return instance
+
+    def pass_forward_predict(self, instance, prediction=None):
+        self.predictions.append(prediction)
+        if prediction != 1:
+            return instance, prediction
+        x = instance.x.copy()
+        x[0] += 100
+        return LabeledInstance.from_array(self.schema, x, instance.y_index), prediction
+
+    def get_schema(self):
+        return self.schema
+
+    def get_input_schema(self):
+        return self.schema
+
+
+class _AboveFifty(_FixedClassifier):
+    """Predicts 1 if the first feature is above 50."""
+
+    def __init__(self, schema):
+        super().__init__(schema, 0)
+
+    def predict(self, instance):
+        return int(instance.x[0] > 50)
+
+    def predict_proba(self, instance):
+        return np.eye(self.schema.get_num_classes())[self.predict(instance)]
+
+
 @pytest.mark.parametrize("classifier_after", [False, True])
-def test_predict_proba_rejects_a_classifier_element_that_overrides_predicting(
-    elec, classifier_after
-):
+def test_predict_proba_uses_what_a_classifier_element_passes_on(elec, classifier_after):
     schema = elec.get_schema()
     pipeline = ClassifierPipeline(
         [_ShiftClassifierElement(_FixedClassifier(schema, 1))]
     )
     if classifier_after:
-        pipeline.add_classifier(_FixedClassifier(schema, 0))
-    with pytest.raises(ValueError, match="pass_forward_predict"):
-        pipeline.predict_proba(elec.next_instance())
+        pipeline.add_classifier(_AboveFifty(schema))
+    instance = elec.next_instance()
+    assert pipeline.predict(instance) == 1
+    np.testing.assert_array_equal(pipeline.predict_proba(instance), [0, 1])
+
+
+def test_predict_proba_gives_a_custom_element_the_prediction(elec):
+    schema = elec.get_schema()
+    step = _ShiftWhenPredictedOne(schema)
+    pipeline = (
+        ClassifierPipeline()
+        .add_classifier(_FixedClassifier(schema, 1))
+        .add_pipeline_element(step)
+        .add_classifier(_AboveFifty(schema))
+    )
+    instance = elec.next_instance()
+    assert pipeline.predict(instance) == 1
+    np.testing.assert_array_equal(pipeline.predict_proba(instance), [0, 1])
+    # The instance is processed once, so the custom element is called once.
+    assert step.predictions == [1]
 
 
 class _CountsPredictions:
@@ -735,7 +792,7 @@ class _CountsPredictions:
         return self.schema
 
 
-def test_predict_proba_does_not_call_elements_after_the_last_classifier(elec):
+def test_predict_proba_processes_elements_after_the_last_classifier_once(elec):
     schema = elec.get_schema()
     step = _CountsPredictions(schema)
     monitor = _CountingMonitor()
@@ -748,7 +805,7 @@ def test_predict_proba_does_not_call_elements_after_the_last_classifier(elec):
     )
     instance = elec.next_instance()
     np.testing.assert_array_equal(pipeline.predict_proba(instance), [0, 1])
-    assert (step.predictions, monitor.calls) == ([], 0)
+    assert (step.predictions, monitor.calls) == ([1], 1)
     assert pipeline.predict(instance) == 1
     assert (step.predictions, monitor.calls) == ([1], 1)
 
@@ -1297,6 +1354,174 @@ def test_a_step_added_while_waiting_gets_the_current_prediction(elec, waiting):
     assert pipeline.predict(instance) == 1
     np.testing.assert_array_equal(pipeline.predict_proba(instance), [0, 1])
     assert step.predictions == [1]
+
+
+def _shifted(instance, amount=100):
+    x = instance.x.copy()
+    x[0] += amount
+    return LabeledInstance.from_array(instance.schema, x, instance.y_index)
+
+
+class _ShiftingClassifierPipeline(ClassifierPipeline):
+    """Adds 100 to the first feature before predicting and training."""
+
+    def pass_forward_predict(self, instance, prediction=None):
+        return super().pass_forward_predict(_shifted(instance), prediction)
+
+    def pass_forward(self, instance):
+        return super().pass_forward(_shifted(instance))
+
+
+class _ShiftWhenTraining(ClassifierPipeline):
+    """Adds 100 to the first feature before training only."""
+
+    def pass_forward(self, instance):
+        return super().pass_forward(_shifted(instance))
+
+
+class _AboveFiftyRecordingTraining(_AboveFifty):
+    def __init__(self, schema):
+        super().__init__(schema)
+        self.trained = []
+
+    def train(self, instance):
+        self.trained.append(float(instance.x[0]))
+
+
+@pytest.mark.parametrize("nested", [False, True])
+def test_a_pipeline_that_overrides_both_methods_keeps_them(elec, nested):
+    schema = elec.get_schema()
+    learner = _AboveFiftyRecordingTraining(schema)
+    pipeline = _ShiftingClassifierPipeline().add_classifier(learner)
+    if nested:
+        pipeline = ClassifierPipeline([pipeline])
+    instance = LabeledInstance.from_array(
+        schema, np.full(schema.get_num_attributes(), 1.0), 0
+    )
+    assert pipeline.predict(instance) == 1
+    pipeline.train(instance)
+    pipeline.train(_shifted(instance, 1))
+    assert learner.trained == [101, 102]
+
+
+@pytest.mark.parametrize("nested", [False, True])
+def test_a_pipeline_that_overrides_only_training_keeps_it(elec, nested):
+    schema = elec.get_schema()
+    learner = _AboveFiftyRecordingTraining(schema)
+    pipeline = _ShiftWhenTraining().add_classifier(learner)
+    if nested:
+        pipeline = ClassifierPipeline([pipeline])
+    instance = LabeledInstance.from_array(
+        schema, np.full(schema.get_num_attributes(), 1.0), 0
+    )
+    assert pipeline.predict(instance) == 0
+    np.testing.assert_array_equal(pipeline.predict_proba(instance), [1, 0])
+    pipeline.train(instance)
+    assert learner.trained == [101]
+
+
+def test_a_regressor_pipeline_that_overrides_both_methods_keeps_them():
+    schema = Schema.from_custom(["x", "y"], "y")
+
+    def sample(value):
+        return RegressionInstance.from_array(schema, np.array([float(value)]), 0.0)
+
+    class Identity(Regressor):
+        def __init__(self):
+            super().__init__(schema=schema)
+            self.trained = []
+
+        def predict(self, instance):
+            return float(instance.x[0])
+
+        def train(self, instance):
+            self.trained.append(float(instance.x[0]))
+
+    class Shifting(RegressorPipeline):
+        def pass_forward_predict(self, instance, prediction=None):
+            return super().pass_forward_predict(sample(instance.x[0] + 100), prediction)
+
+        def pass_forward(self, instance):
+            return super().pass_forward(sample(instance.x[0] + 100))
+
+    learner = Identity()
+    pipeline = Shifting().add_regressor(learner)
+    first = sample(1)
+    assert pipeline.predict(first) == 101
+    pipeline.train(first)
+    pipeline.train(sample(2))
+    assert learner.trained == [101, 102]
+
+
+class _Alternating(_FixedClassifier):
+    """Predicts 1, 0, 1, ... and counts how often it is asked."""
+
+    def __init__(self, schema):
+        super().__init__(schema, 0)
+        self.calls = 0
+
+    def predict(self, instance):
+        self.calls += 1
+        return self.calls % 2
+
+
+def test_a_detector_added_while_waiting_sees_the_returned_prediction(elec):
+    schema = elec.get_schema()
+    learner, inner, seen = _Alternating(schema), BasePipeline(), []
+    pipeline = ClassifierPipeline().add_classifier(learner).add_pipeline_element(inner)
+    instance = elec.next_instance()
+    assert pipeline.predict(instance) == 1
+    inner.add_drift_detector(ADWIN(), lambda x, pred: seen.append(pred) or 0.0)
+    second = pipeline.predict(instance)
+    assert (learner.calls, seen) == (2, [second])
+
+
+class _AlternatingVotes(_FixedClassifier):
+    """Keeps the default predict; its votes alternate and are counted."""
+
+    def __init__(self, schema):
+        super().__init__(schema, 0)
+        self.calls = 0
+
+    predict = Classifier.predict
+
+    def predict_proba(self, instance):
+        self.calls += 1
+        return np.eye(self.schema.get_num_classes())[self.calls % 2]
+
+
+def test_predict_proba_reuses_the_votes_it_predicted_with(elec):
+    schema = elec.get_schema()
+    learner, seen = _AlternatingVotes(schema), []
+    pipeline = (
+        ClassifierPipeline()
+        .add_classifier(learner)
+        .add_drift_detector(ADWIN(), lambda x, pred: seen.append(pred) or 0.0)
+    )
+    instance = elec.next_instance()
+    result = pipeline.predict_proba(instance)
+    assert learner.calls == 1
+    assert seen == [int(np.argmax(result))]
+    # A later call asks again, so it follows the learner.
+    np.testing.assert_array_equal(pipeline.predict_proba(instance), [1, 0])
+    assert learner.calls == 2
+
+
+def test_predict_proba_asks_again_if_predict_is_overridden(elec):
+    schema = elec.get_schema()
+
+    class Counting(_FixedClassifier):
+        calls = 0
+
+        def predict_proba(self, instance):
+            self.calls += 1
+            return super().predict_proba(instance)
+
+    learner = Counting(schema, 1)
+    pipeline = ClassifierPipeline().add_classifier(learner)
+    np.testing.assert_array_equal(pipeline.predict_proba(elec.next_instance()), [0, 1])
+    # predict is its own, so its probabilities are asked for separately.
+    assert learner.calls == 1
 
 
 def test_max_pending_must_not_be_negative():

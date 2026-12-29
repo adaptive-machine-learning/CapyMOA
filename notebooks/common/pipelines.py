@@ -301,7 +301,7 @@ ob_evaluator.accuracy()
 # Similar as classifiers, a `ClassifierPipeline` supports `train` and `test`. Hence, we can use it in the same way as we would use other capymoa classifiers.
 #
 # - When calling `predict`, the pipeline object internally calls `pass_forward_predict` on all elements and then returns the resulting prediction.
-# - When calling `train`, the pipeline object internally calls `pass_forward` on all elements.
+# - When calling `train`, the pipeline trains each learner on the instance, as `pass_forward` does on all elements. It reuses the work done to predict, as the next point says.
 # - Each instance is processed once. The pipeline remembers what it did to predict for an instance, and `train` reuses it. So each transformer transforms an instance once, and each drift detector sees it once. The pipeline recognises an instance by its feature values, so the label can arrive later, on a different object. After a custom pipeline element, the rest of the pipeline sees the instance again when it trains. See `BasePipeline` for the details.
 #
 # Creating a pipeline consists of the following steps:
