@@ -120,7 +120,11 @@ class Schema:
             )
 
     def _get_nominal_indexes(self, attr_index: int) -> dict[str, int]:
-        """Return a map from value to index for the nominal attribute ``attr_index``.
+        """Return a map from CSV text to index for the nominal attribute ``attr_index``.
+
+        The text is a value of the attribute. If no value is a number, the text can
+        also be an index. Otherwise ``1`` could be a value or an index, and an index
+        would give a wrong value without an error.
 
         ``attr_index`` counts the target, as in the MOA header. Use this instead
         of the Java ``Attribute.indexOfValue``, which adds an unknown value to
@@ -132,6 +136,8 @@ class Schema:
         if indexes is None:
             values = self._moa_header.attribute(attr_index).getAttributeValues()
             indexes = {str(value): i for i, value in enumerate(values)}
+            if not any(_is_number(value) for value in indexes):
+                indexes |= {str(i): i for i in range(len(indexes))}
             self._nominal_indexes[attr_index] = indexes
         return indexes
 
@@ -522,6 +528,14 @@ class ARFFStream(MOAStream[_AnyInstance]):
 
         moa_stream = ArffFileStream(str(path), class_index)
         super().__init__(moa_stream=moa_stream, CLI=CLI)
+
+
+def _is_number(text: str) -> bool:
+    try:
+        float(text)
+    except ValueError:
+        return False
+    return True
 
 
 def _check_label_indexes(labels: np.ndarray) -> None:

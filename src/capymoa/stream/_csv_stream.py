@@ -14,7 +14,8 @@ class CSVStream(Stream[_AnyInstance]):
     """Create a CapyMOA datastream from a CSV file.
 
     * The CSV file **must** have a header row with feature names.
-    * Integers or strings can specify nominal features.
+    * A nominal value is one of its ``categories``. If none of them is a number, it
+      can also be an index, such as ``0`` for the first category.
     * ``?`` represent missing values.
     * A row that does not fit the schema, such as one with an unknown nominal value,
       raises a ``ValueError``. The stream reads one row ahead, so the error comes
