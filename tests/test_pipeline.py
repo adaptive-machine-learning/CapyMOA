@@ -7,6 +7,7 @@ without checking output. See adaptive-machine-learning/backlog#87 and #154.
 
 import re
 from html.parser import HTMLParser
+from unittest.mock import Mock
 
 import numpy as np
 import pytest
@@ -742,17 +743,30 @@ class _AboveFifty(_FixedClassifier):
         return np.eye(self.schema.get_num_classes())[self.predict(instance)]
 
 
-@pytest.mark.parametrize("classifier_after", [False, True])
-def test_predict_proba_uses_what_a_classifier_element_passes_on(elec, classifier_after):
+def test_predict_proba_uses_what_a_classifier_element_passes_on(elec):
     schema = elec.get_schema()
     pipeline = ClassifierPipeline(
-        [_ShiftClassifierElement(_FixedClassifier(schema, 1))]
-    )
-    if classifier_after:
-        pipeline.add_classifier(_AboveFifty(schema))
+        [_ShiftClassifierElement(_FixedClassifier(schema, 0))]
+    ).add_classifier(_AboveFifty(schema))
     instance = elec.next_instance()
     assert pipeline.predict(instance) == 1
     np.testing.assert_array_equal(pipeline.predict_proba(instance), [0, 1])
+
+
+@pytest.mark.parametrize("classifier_before", [False, True])
+def test_predict_proba_rejects_a_classifier_element_that_overrides_predicting(
+    elec, classifier_before
+):
+    """Its classifier may have predicted for a different instance."""
+    schema = elec.get_schema()
+    pipeline = ClassifierPipeline()
+    if classifier_before:
+        pipeline.add_classifier(_FixedClassifier(schema, 1))
+    pipeline.add_pipeline_element(_ShiftClassifierElement(_AboveFifty(schema)))
+    instance = elec.next_instance()
+    assert pipeline.predict(instance) == 0
+    with pytest.raises(ValueError, match="inside _ShiftClassifierElement"):
+        pipeline.predict_proba(instance)
 
 
 def test_predict_proba_gives_a_custom_element_the_prediction(elec):
@@ -1172,6 +1186,27 @@ def test_a_subclass_of_a_built_in_element_keeps_its_override(elec):
     ]
 
 
+@pytest.mark.parametrize(
+    "make",
+    [
+        lambda schema: _ShiftWhenPredicting(_Identity(schema)),
+        lambda schema: _ShiftClassifierElement(_FixedClassifier(schema, 0)),
+    ],
+    ids=["transformer", "classifier"],
+)
+def test_an_element_that_overrides_only_predicting_trains_as_usual(elec, make):
+    schema = elec.get_schema()
+    classifier = _RecordingClassifier(schema)
+    pipeline = ClassifierPipeline([make(schema)]).add_classifier(classifier)
+    predicted, unpredicted = elec.next_instance(), elec.next_instance()
+    pipeline.predict(predicted)
+    pipeline.train(predicted)
+    pipeline.train(unpredicted)
+    assert classifier.seen == [tuple(_shifted(predicted).x)]
+    # With or without a prediction first, the shift is only for predicting.
+    assert classifier.trained == [tuple(predicted.x), tuple(unpredicted.x)]
+
+
 class _ShiftingPipeline(BasePipeline):
     """A subclass of BasePipeline that adds 100 before its elements."""
 
@@ -1218,6 +1253,43 @@ def test_predicting_again_uses_a_step_added_to_a_nested_pipeline(elec):
     assert added.calls == 1
     assert classifier.seen[1:] == [tuple(instance.x + 101)] * 2
     assert classifier.trained == [tuple(instance.x + 101)]
+
+
+@pytest.mark.parametrize("change", ["add", "replace"])
+@pytest.mark.parametrize("deeper", [False, True])
+def test_predicting_again_sees_a_change_inside_a_pipeline_that_overrides_predicting(
+    elec, change, deeper
+):
+    schema = elec.get_schema()
+    inner = BasePipeline([ClassifierPipelineElement(_FixedClassifier(schema, 0))])
+    override = _PredictingOverride([inner])
+    pipeline = ClassifierPipeline([override])
+    instance = elec.next_instance()
+    assert pipeline.predict(instance) == 0
+    changed = inner if deeper else override
+    new = ClassifierPipelineElement(_FixedClassifier(schema, 1))
+    if change == "add":
+        changed.add_pipeline_element(new)
+    else:
+        changed.elements[-1] = new
+    assert pipeline.predict(instance) == 1
+
+
+def test_predicting_again_asks_a_learner_that_replaced_another(elec):
+    schema = elec.get_schema()
+    shift = _Shift(schema, 1)
+    pipeline = (
+        ClassifierPipeline()
+        .add_transformer(shift)
+        .add_classifier(_FixedClassifier(schema, 0))
+    )
+    instance = elec.next_instance()
+    assert pipeline.predict(instance) == 0
+    pipeline.elements[-1] = ClassifierPipelineElement(_FixedClassifier(schema, 1))
+    assert pipeline.predict(instance) == 1
+    np.testing.assert_array_equal(pipeline.predict_proba(instance), [0, 1])
+    # The step before the learner is kept.
+    assert shift.calls == 1
 
 
 def test_a_classifier_added_to_an_empty_nested_pipeline_answers_for_waiting_instances(
@@ -1404,6 +1476,29 @@ def test_a_pipeline_that_overrides_both_methods_keeps_them(elec, nested):
     assert learner.trained == [101, 102]
 
 
+class _WithoutElements(BasePipeline):
+    """Overrides both methods and does not call ``super().__init__()``."""
+
+    def __init__(self, learner):
+        self.learner = learner
+
+    def pass_forward_predict(self, instance, prediction=None):
+        return instance, self.learner.predict(instance)
+
+    def pass_forward(self, instance):
+        self.learner.train(instance)
+        return instance
+
+
+def test_a_nested_pipeline_without_elements_keeps_working(elec):
+    learner = _RecordingClassifier(elec.get_schema())
+    pipeline = ClassifierPipeline([_WithoutElements(learner)], validate_schema=False)
+    instance = elec.next_instance()
+    assert pipeline.predict(instance) == 0
+    pipeline.train(instance)
+    assert learner.trained == [tuple(instance.x)]
+
+
 @pytest.mark.parametrize("nested", [False, True])
 def test_a_pipeline_that_overrides_only_training_keeps_it(elec, nested):
     schema = elec.get_schema()
@@ -1465,15 +1560,17 @@ class _Alternating(_FixedClassifier):
         return self.calls % 2
 
 
-def test_a_detector_added_while_waiting_sees_the_returned_prediction(elec):
+def test_detectors_added_while_waiting_see_the_returned_prediction(elec):
     schema = elec.get_schema()
     learner, inner, seen = _Alternating(schema), BasePipeline(), []
     pipeline = ClassifierPipeline().add_classifier(learner).add_pipeline_element(inner)
     instance = elec.next_instance()
     assert pipeline.predict(instance) == 1
-    inner.add_drift_detector(ADWIN(), lambda x, pred: seen.append(pred) or 0.0)
+    for _ in range(2):
+        inner.add_drift_detector(ADWIN(), lambda x, pred: seen.append(pred) or 0.0)
     second = pipeline.predict(instance)
-    assert (learner.calls, seen) == (2, [second])
+    # The learner is asked once more, not once for each added detector.
+    assert (learner.calls, seen) == (2, [second, second])
 
 
 class _AlternatingVotes(_FixedClassifier):
@@ -1522,6 +1619,41 @@ def test_predict_proba_asks_again_if_predict_is_overridden(elec):
     np.testing.assert_array_equal(pipeline.predict_proba(elec.next_instance()), [0, 1])
     # predict is its own, so its probabilities are asked for separately.
     assert learner.calls == 1
+
+
+class _DefaultPredict(_FixedClassifier):
+    """Keeps the default predict, so its probabilities can be reused."""
+
+    predict = Classifier.predict
+
+
+class _SofterProbabilities(ClassifierPipelineElement):
+    """A classifier element that overrides only the probabilities."""
+
+    def predict_proba(self, instance):
+        return 0.5 * super().predict_proba(instance) + 0.25
+
+
+def test_predict_proba_uses_an_override_on_the_classifier_element(elec):
+    pipeline = ClassifierPipeline(
+        [_SofterProbabilities(_DefaultPredict(elec.get_schema(), 0))]
+    )
+    instance = elec.next_instance()
+    # The first call for an instance and a later one give the same.
+    for _ in range(2):
+        np.testing.assert_array_equal(pipeline.predict_proba(instance), [0.75, 0.25])
+    assert pipeline.predict(instance) == 0
+
+
+def test_predict_uses_a_method_set_on_one_learner_or_on_a_stub(elec):
+    schema = elec.get_schema()
+    changed = _DefaultPredict(schema, 0)
+    changed.predict = lambda instance: 1
+    stub = Mock(spec=Classifier, schema=schema)
+    stub.predict.return_value = 1
+    for learner in (changed, stub):
+        pipeline = ClassifierPipeline().add_classifier(learner)
+        assert pipeline.predict(elec.next_instance()) == 1
 
 
 def test_max_pending_must_not_be_negative():
