@@ -315,12 +315,19 @@ class MOAClusterer(Clusterer):
         return str(self.moa_learner.getOptions().getHelpString())
 
     def train(self, instance):
-        self.moa_learner.trainOnInstance(instance.java_instance.getData())
+        # Every instance has a target column in MOA, which is NaN if there is no label.
+        # MOA expects its caller to remove it, or a clusterer would use it as a feature.
+        # A few clusterers, such as MCOD, keep the column and skip it themselves.
+        data = instance.java_instance.getData()
+        if not self.moa_learner.keepClassLabel():
+            data = data.copy()  # The instance of the caller keeps its label.
+            data.deleteAttributeAt(data.classIndex())
+        self.moa_learner.trainOnInstance(data)
 
     def _get_micro_clusters_centers(self):
         ret = []
         for c in self.moa_learner.getMicroClusteringResult().getClustering():
-            java_array = c.getCenter()[:-1]
+            java_array = c.getCenter()
             python_array = [
                 java_array[i] for i in range(len(java_array))
             ]  # Convert to Python list
@@ -342,7 +349,7 @@ class MOAClusterer(Clusterer):
     def _get_clusters_centers(self):
         ret = []
         for c in self.moa_learner.getClusteringResult().getClustering():
-            java_array = c.getCenter()[:-1]
+            java_array = c.getCenter()
             python_array = [
                 java_array[i] for i in range(len(java_array))
             ]  # Convert to Python list
