@@ -1,5 +1,8 @@
+from types import SimpleNamespace
+
 import numpy as np
 import pytest
+from moa.clusterers import CobWeb
 from moa.clusterers.outliers.MCOD import MCOD
 
 from capymoa.base import MOAClusterer
@@ -98,7 +101,7 @@ def test_training_keeps_the_label_of_the_instance(name: str):
     np.testing.assert_array_equal(row, [*BLOB_CENTRES[0], 1])
 
 
-class _MCOD(MOAClusterer):
+class _OtherClusterer(MOAClusterer):
     def implements_micro_clusters(self) -> bool:
         return False
 
@@ -109,8 +112,32 @@ class _MCOD(MOAClusterer):
 def test_a_clusterer_that_keeps_the_label_gets_all_features():
     """MCOD skips the last column itself, so it must get the label."""
     schema = _schema(["x", "y", "class"])
-    clusterer = _MCOD(MCOD, schema)
+    clusterer = _OtherClusterer(MCOD, schema)
     # Only ``y`` separates the last point from the others.
     for y in [0.2] * 60 + [0.9]:
         clusterer.train(LabeledInstance.from_array(schema, np.array([0.5, y]), 0))
     assert len(clusterer.moa_learner.getOutliersResult()) == 1
+
+
+@pytest.mark.parametrize("columns", [["x", "y", "class"], ["class", "x", "y"]])
+def test_the_header_matches_the_values(columns: list[str]):
+    """CobWeb reads the type of each value from the header."""
+    schema = _schema(columns)
+    clusterer = _OtherClusterer(CobWeb, schema)
+    # Large values, so that CobWeb fails if it reads ``x`` as one of the two classes.
+    for x, y in 10 * _points()[:100]:
+        values = {"x": str(x), "y": str(y), "class": "b"}
+        row = [values[column] for column in columns]
+        clusterer.train(LabeledInstance.from_csv_row(schema, row))
+
+    seen = []
+    clusterer.moa_learner = SimpleNamespace(
+        keepClassLabel=lambda: False, trainOnInstance=seen.append
+    )
+    row = [{"x": "0.25", "y": "0.75", "class": "b"}[column] for column in columns]
+    clusterer.train(LabeledInstance.from_csv_row(schema, row))
+    (data,) = seen
+    assert list(data.toDoubleArray()) == [0.25, 0.75]
+    assert [str(data.attribute(i).name()) for i in range(2)] == ["x", "y"]
+    # MOA reads a class index after the last value as "no class".
+    assert data.classIndex() == data.numAttributes()
