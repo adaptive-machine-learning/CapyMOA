@@ -8,6 +8,7 @@ without checking output. See adaptive-machine-learning/backlog#87 and #154.
 import re
 from html.parser import HTMLParser
 
+import numpy as np
 import pytest
 from jpype import JException
 from moa.streams.filters import (
@@ -23,8 +24,10 @@ from moa.streams.filters import (
 )
 
 from capymoa.anomaly import HalfSpaceTrees
-from capymoa.classifier import OnlineBagging, evaluate_classifier
+from capymoa.base import Classifier
+from capymoa.classifier import HoeffdingTree, OnlineBagging, evaluate_classifier
 from capymoa.classifier.evaluate import ClassificationEvaluator
+from capymoa.core import LabeledInstance
 from capymoa.datasets import CovtypeTiny, ElectricityTiny, FriedTiny
 from capymoa.drift.detectors import ADWIN
 from capymoa.regressor import AdaptiveRandomForestRegressor
@@ -35,6 +38,7 @@ from capymoa.stream.preprocessing import (
     DriftDetectorPipelineElement,
     MOATransformer,
     RegressorPipeline,
+    Transformer,
     TransformerPipelineElement,
 )
 
@@ -370,6 +374,392 @@ def test_transformer_pipeline_matches_equivalent_manual_loop():
     results = evaluate_classifier(stream_b, pipeline, optimise=False)
 
     assert results["cumulative"]["accuracy"] == pytest.approx(expected)
+
+
+# ------------------------------------------------------------------ predict_proba
+
+
+class _CountingMonitor:
+    """A drift detector input function that counts its calls."""
+
+    def __init__(self):
+        self.calls = 0
+
+    def __call__(self, instance, prediction):
+        self.calls += 1
+        return 0.0
+
+
+def test_predict_proba_matches_the_classifier_on_transformed_instances():
+    """The pipeline gives what its classifier gives on the transformed instance."""
+    stream_a = ElectricityTiny()
+    transformer_a = _normaliser(stream_a.get_schema())
+    learner_a = HoeffdingTree(transformer_a.get_schema())
+    expected = []
+    for _ in range(300):
+        transformed = transformer_a.transform_instance(stream_a.next_instance())
+        expected.append(learner_a.predict_proba(transformed))
+        learner_a.train(transformed)
+
+    stream_b = ElectricityTiny()
+    transformer_b = _normaliser(stream_b.get_schema())
+    pipeline = (
+        ClassifierPipeline()
+        .add_transformer(transformer_b)
+        .add_classifier(HoeffdingTree(transformer_b.get_schema()))
+    )
+    for want in expected:
+        instance = stream_b.next_instance()
+        np.testing.assert_array_equal(pipeline.predict_proba(instance), want)
+        pipeline.train(instance)
+
+
+def test_predict_proba_agrees_with_predict(elec):
+    pipeline = (
+        ClassifierPipeline()
+        .add_transformer(_normaliser(elec.get_schema()))
+        .add_classifier(HoeffdingTree(elec.get_schema()))
+    )
+    for _ in range(300):
+        instance = elec.next_instance()
+        assert pipeline.predict(instance) == int(
+            np.argmax(pipeline.predict_proba(instance))
+        )
+        pipeline.train(instance)
+
+
+def test_predict_proba_does_not_update_drift_detectors(elec):
+    monitor = _CountingMonitor()
+    pipeline = (
+        ClassifierPipeline()
+        .add_classifier(HoeffdingTree(elec.get_schema()))
+        .add_drift_detector(ADWIN(), monitor)
+    )
+    instance = elec.next_instance()
+    pipeline.predict_proba(instance)
+    assert monitor.calls == 0
+    pipeline.predict(instance)
+    assert monitor.calls == 1
+
+
+def test_predict_proba_through_a_nested_preprocessing_pipeline(elec):
+    monitor = _CountingMonitor()
+    preprocessing = (
+        BasePipeline()
+        .add_transformer(_normaliser(elec.get_schema()))
+        .add_drift_detector(ADWIN(), monitor)
+    )
+    nested = (
+        ClassifierPipeline()
+        .add_pipeline_element(preprocessing)
+        .add_classifier(HoeffdingTree(elec.get_schema()))
+    )
+    flat = (
+        ClassifierPipeline()
+        .add_transformer(_normaliser(elec.get_schema()))
+        .add_classifier(HoeffdingTree(elec.get_schema()))
+    )
+    for _ in range(300):
+        instance = elec.next_instance()
+        np.testing.assert_array_equal(
+            nested.predict_proba(instance), flat.predict_proba(instance)
+        )
+        nested.train(instance)
+        flat.train(instance)
+    assert monitor.calls == 0
+
+
+class _CountingShift(Transformer):
+    """Adds its call count to every feature, so a second call shows."""
+
+    def __init__(self, schema):
+        self.schema = schema
+        self.calls = 0
+
+    def transform_instance(self, instance):
+        self.calls += 1
+        return LabeledInstance.from_array(
+            self.schema, instance.x + self.calls, instance.y_index
+        )
+
+    def get_schema(self):
+        return self.schema
+
+    def restart(self):
+        self.calls = 0
+
+
+class _RecordingClassifier(Classifier):
+    """Always predicts class 0, and records the features it is asked about."""
+
+    def __init__(self, schema):
+        super().__init__(schema=schema)
+        self.seen = []
+
+    def train(self, instance):
+        pass
+
+    def predict(self, instance):
+        self.seen.append(tuple(instance.x))
+        return 0
+
+    def predict_proba(self, instance):
+        self.seen.append(tuple(instance.x))
+        return np.eye(self.schema.get_num_classes())[0]
+
+    def __str__(self):
+        return "RecordingClassifier"
+
+
+def test_predict_proba_transforms_once_through_a_nested_classifier_pipeline(elec):
+    schema = elec.get_schema()
+    shift = _CountingShift(schema)
+    inner_classifier = _RecordingClassifier(schema)
+    outer_classifier = _RecordingClassifier(schema)
+    inner = ClassifierPipeline().add_transformer(shift).add_classifier(inner_classifier)
+    pipeline = ClassifierPipeline([inner]).add_classifier(outer_classifier)
+    instance = elec.next_instance()
+    pipeline.predict_proba(instance)
+    assert shift.calls == 1
+    assert outer_classifier.seen == inner_classifier.seen == [tuple(instance.x + 1)]
+
+
+def test_predict_proba_finds_a_classifier_inside_a_nested_base_pipeline(elec):
+    pipeline = ClassifierPipeline(
+        [BasePipeline([ClassifierPipelineElement(HoeffdingTree(elec.get_schema()))])]
+    )
+    for _ in range(100):
+        instance = elec.next_instance()
+        assert pipeline.predict(instance) == int(
+            np.argmax(pipeline.predict_proba(instance))
+        )
+        pipeline.train(instance)
+
+
+class _AddToFirstFeature:
+    """A custom element that adds ``amount`` to the first feature when predicting."""
+
+    def __init__(self, schema, amount):
+        self.schema = schema
+        self.amount = amount
+
+    def _shifted(self, instance):
+        x = instance.x.copy()
+        x[0] += self.amount
+        return LabeledInstance.from_array(self.schema, x, instance.y_index)
+
+    def pass_forward(self, instance):
+        return self._shifted(instance)
+
+    def pass_forward_predict(self, instance, prediction=None):
+        return self._shifted(instance), prediction
+
+    def get_schema(self):
+        return self.schema
+
+    def get_input_schema(self):
+        return self.schema
+
+
+class _Identity(Transformer):
+    """Returns every instance unchanged."""
+
+    def __init__(self, schema):
+        self.schema = schema
+
+    def transform_instance(self, instance):
+        return instance
+
+    def get_schema(self):
+        return self.schema
+
+    def restart(self):
+        pass
+
+
+class _ShiftWhenPredicting(TransformerPipelineElement):
+    """A subclass that changes the instance before the wrapped transformer."""
+
+    def pass_forward_predict(self, instance, prediction=None):
+        x = instance.x.copy()
+        x[0] += 100
+        moved = LabeledInstance.from_array(instance.schema, x, instance.y_index)
+        return super().pass_forward_predict(moved, prediction)
+
+
+@pytest.mark.parametrize("subclass", [False, True])
+def test_predict_proba_rejects_a_custom_element_before_a_classifier(elec, subclass):
+    schema = elec.get_schema()
+    if subclass:
+        step = _ShiftWhenPredicting(_Identity(schema))
+    else:
+        step = _AddToFirstFeature(schema, 100)
+    classifier = _RecordingClassifier(schema)
+    pipeline = ClassifierPipeline([step]).add_classifier(classifier)
+    with pytest.raises(ValueError, match="pass_forward_predict"):
+        pipeline.predict_proba(elec.next_instance())
+    assert classifier.seen == []
+
+
+def test_predict_proba_rejects_a_custom_element_in_a_nested_pipeline(elec):
+    schema = elec.get_schema()
+    inner = BasePipeline().add_pipeline_element(_AddToFirstFeature(schema, 100))
+    classifier = _RecordingClassifier(schema)
+    pipeline = ClassifierPipeline([inner]).add_classifier(classifier)
+    with pytest.raises(ValueError, match="_AddToFirstFeature comes before it"):
+        pipeline.predict_proba(elec.next_instance())
+    assert classifier.seen == []
+
+
+class _FixedClassifier(Classifier):
+    """Always predicts ``label``, with all the probability on it."""
+
+    def __init__(self, schema, label):
+        super().__init__(schema=schema)
+        self.label = label
+
+    def train(self, instance):
+        pass
+
+    def predict(self, instance):
+        return self.label
+
+    def predict_proba(self, instance):
+        return np.eye(self.schema.get_num_classes())[self.label]
+
+    def __str__(self):
+        return f"FixedClassifier({self.label})"
+
+
+class _TrainingOverride(ClassifierPipeline):
+    """A pipeline subclass that overrides only how it trains."""
+
+    def pass_forward(self, instance):
+        return super().pass_forward(instance)
+
+
+class _PredictingOverride(ClassifierPipeline):
+    """A pipeline subclass that overrides how it predicts."""
+
+    def pass_forward_predict(self, instance, prediction=None):
+        return super().pass_forward_predict(instance, prediction)
+
+
+@pytest.mark.parametrize("classifier_before", [False, True])
+def test_predict_proba_enters_a_nested_pipeline_that_overrides_only_training(
+    elec, classifier_before
+):
+    schema = elec.get_schema()
+    monitor = _CountingMonitor()
+    inner = (
+        _TrainingOverride()
+        .add_classifier(_FixedClassifier(schema, 1))
+        .add_drift_detector(ADWIN(), monitor)
+    )
+    pipeline = ClassifierPipeline()
+    if classifier_before:
+        pipeline.add_classifier(_FixedClassifier(schema, 0))
+    pipeline.add_pipeline_element(inner)
+    instance = elec.next_instance()
+    np.testing.assert_array_equal(pipeline.predict_proba(instance), [0, 1])
+    assert monitor.calls == 0
+    assert pipeline.predict(instance) == 1
+    assert monitor.calls == 1
+
+
+def test_predict_proba_raises_when_the_last_classifier_is_hidden(elec):
+    schema = elec.get_schema()
+    hidden = _PredictingOverride().add_classifier(_FixedClassifier(schema, 1))
+    pipeline = (
+        ClassifierPipeline()
+        .add_classifier(_FixedClassifier(schema, 0))
+        .add_pipeline_element(hidden)
+    )
+    with pytest.raises(
+        ValueError, match="_PredictingOverride comes before it or contains"
+    ):
+        pipeline.predict_proba(elec.next_instance())
+
+
+class _ShiftClassifierElement(ClassifierPipelineElement):
+    """A classifier element that adds 100 to the instance it passes on."""
+
+    def pass_forward_predict(self, instance, prediction=None):
+        instance, prediction = super().pass_forward_predict(instance, prediction)
+        x = instance.x.copy()
+        x[0] += 100
+        moved = LabeledInstance.from_array(instance.schema, x, instance.y_index)
+        return moved, prediction
+
+
+@pytest.mark.parametrize("classifier_after", [False, True])
+def test_predict_proba_rejects_a_classifier_element_that_overrides_predicting(
+    elec, classifier_after
+):
+    schema = elec.get_schema()
+    pipeline = ClassifierPipeline(
+        [_ShiftClassifierElement(_FixedClassifier(schema, 1))]
+    )
+    if classifier_after:
+        pipeline.add_classifier(_FixedClassifier(schema, 0))
+    with pytest.raises(ValueError, match="pass_forward_predict"):
+        pipeline.predict_proba(elec.next_instance())
+
+
+class _CountsPredictions:
+    """A custom element that records the predictions it is given."""
+
+    def __init__(self, schema):
+        self.schema = schema
+        self.predictions = []
+
+    def pass_forward(self, instance):
+        return instance
+
+    def pass_forward_predict(self, instance, prediction=None):
+        self.predictions.append(prediction)
+        return instance, prediction
+
+    def get_schema(self):
+        return self.schema
+
+    def get_input_schema(self):
+        return self.schema
+
+
+def test_predict_proba_does_not_call_elements_after_the_last_classifier(elec):
+    schema = elec.get_schema()
+    step = _CountsPredictions(schema)
+    monitor = _CountingMonitor()
+    hidden_detector = _PredictingOverride().add_drift_detector(ADWIN(), monitor)
+    pipeline = (
+        ClassifierPipeline()
+        .add_classifier(_FixedClassifier(schema, 1))
+        .add_pipeline_element(step)
+        .add_pipeline_element(hidden_detector)
+    )
+    instance = elec.next_instance()
+    np.testing.assert_array_equal(pipeline.predict_proba(instance), [0, 1])
+    assert (step.predictions, monitor.calls) == ([], 0)
+    assert pipeline.predict(instance) == 1
+    assert (step.predictions, monitor.calls) == ([1], 1)
+
+
+def test_predict_proba_rejects_a_pipeline_that_overrides_predicting(elec):
+    schema = elec.get_schema()
+    pipeline = _PredictingOverride().add_classifier(_FixedClassifier(schema, 1))
+    with pytest.raises(ValueError, match="overrides pass_forward_predict"):
+        pipeline.predict_proba(elec.next_instance())
+    trains_its_own_way = _TrainingOverride().add_classifier(_FixedClassifier(schema, 1))
+    np.testing.assert_array_equal(
+        trains_its_own_way.predict_proba(elec.next_instance()), [0, 1]
+    )
+
+
+def test_predict_proba_without_a_classifier_raises(elec):
+    pipeline = ClassifierPipeline().add_transformer(_normaliser(elec.get_schema()))
+    with pytest.raises(ValueError, match="no classifier"):
+        pipeline.predict_proba(elec.next_instance())
 
 
 # ============================================================================

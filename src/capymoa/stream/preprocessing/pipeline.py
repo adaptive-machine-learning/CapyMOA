@@ -89,6 +89,14 @@ class ClassifierPipelineElement(PipelineElement):
         """
         return instance, self.learner.predict(instance)
 
+    def predict_proba(self, instance: Instance) -> LabelProbabilities:
+        """Return the learner's class probabilities for an instance.
+
+        :param instance: Instance to classify.
+        :returns: One probability per class.
+        """
+        return self.learner.predict_proba(instance)
+
     def get_schema(self) -> Schema | None:
         """Return the schema the wrapped classifier expects; learners do not alter it."""
         return getattr(self.learner, "schema", None)
@@ -457,6 +465,50 @@ class BasePipeline(PipelineElement):
             inst, pred = element.pass_forward_predict(inst, pred)
         return inst, pred
 
+    def _predict_proba_steps(
+        self, instance: Instance, proba: LabelProbabilities | None
+    ) -> tuple[Instance, LabelProbabilities | None, Any]:
+        """Pass an instance through, asking each classifier for probabilities.
+
+        Built-in transformers transform the instance, drift detectors are
+        skipped, and nested pipelines that predict as usual are entered. The
+        walk stops at any other element and does not call it. That is allowed
+        only if no classifier comes after it.
+
+        Returns the instance, the last classifier's probabilities (or
+        ``proba`` if there is none so far), and the element where the walk
+        stopped, or ``None``.
+
+        :raises ValueError: If the walk stops before a classifier.
+        """
+        inst = instance
+        for i, element in enumerate(self.elements):
+            if _predicts_as(element, ClassifierPipelineElement):
+                proba = element.predict_proba(inst)
+                continue
+            if _predicts_as(element, DriftDetectorPipelineElement):
+                continue
+            if _predicts_as(element, TransformerPipelineElement):
+                inst, _pred = element.pass_forward_predict(inst, None)
+                continue
+            if _predicts_as(element, BasePipeline):
+                inst, proba, stopped = element._predict_proba_steps(inst, proba)
+                if stopped is None:
+                    continue
+                rest = self.elements[i + 1 :]
+            else:
+                stopped = element
+                rest = self.elements[i:]
+            if any(_contains_classifier(other) for other in rest):
+                raise ValueError(
+                    f"Cannot reach the last classifier: {type(stopped).__name__} "
+                    "comes before it or contains it. predict_proba supports only "
+                    "built-in elements and pipelines that do not override "
+                    "pass_forward_predict."
+                )
+            return inst, proba, stopped
+        return inst, proba, None
+
     def __str__(self):
         return " | ".join(str(element) for element in self.elements)
 
@@ -474,6 +526,23 @@ class BasePipeline(PipelineElement):
         except Exception:  # noqa: BLE001
             # A display hook must never raise. None makes Jupyter show plain text.
             return None
+
+
+def _predicts_as(element: Any, base: type) -> bool:
+    """Return whether ``element`` is a ``base`` that predicts as ``base`` does."""
+    return (
+        isinstance(element, base)
+        and type(element).pass_forward_predict is base.pass_forward_predict
+    )
+
+
+def _contains_classifier(element: Any) -> bool:
+    """Return whether ``element`` is or contains a classifier."""
+    if isinstance(element, ClassifierPipelineElement):
+        return True
+    return isinstance(element, BasePipeline) and any(
+        _contains_classifier(other) for other in element.elements
+    )
 
 
 class ClassifierPipeline(BasePipeline, Classifier):
@@ -509,8 +578,35 @@ class ClassifierPipeline(BasePipeline, Classifier):
         return pred
 
     def predict_proba(self, instance: Instance) -> LabelProbabilities:
-        # TODO: Discuss how handle this
-        raise NotImplementedError
+        """Return the class probabilities for an instance.
+
+        The instance passes through the pipeline as in :meth:`predict`, and
+        the last classifier in the pipeline gives the probabilities.
+
+        This works with the built-in elements and with nested pipelines. Any
+        other element, for example a custom one or a subclass that overrides
+        ``pass_forward_predict``, may come only after the last classifier, and
+        it is not called. If it changes the prediction, the result can differ
+        from :meth:`predict`.
+
+        Drift detectors are not updated. Only :meth:`predict` updates them, so
+        calling both for the same instance updates each detector once.
+
+        :param instance: Instance to classify.
+        :returns: One probability per class.
+        :raises ValueError: If the pipeline has no classifier, overrides
+            ``pass_forward_predict``, or has another element before the last
+            classifier or around it.
+        """
+        if type(self).pass_forward_predict is not BasePipeline.pass_forward_predict:
+            raise ValueError(
+                "Cannot reach the last classifier: this pipeline overrides "
+                "pass_forward_predict."
+            )
+        _inst, proba, _stopped = self._predict_proba_steps(instance, None)
+        if proba is None:
+            raise ValueError("This pipeline has no classifier to predict with.")
+        return proba
 
 
 class RegressorPipeline(BasePipeline, Regressor):

@@ -12,18 +12,35 @@
 ...     .add_drift_detector(ADWIN(), prediction_is_correct())
 ... )
 
-At the moment only scalar-based drift detection monitors work with the pipeline API.
-However, we provide a few options: :func:`prediction_is_correct` for classification
-accuracy, :func:`absolute_error` for regression error, and :func:`feature_value` for
-monitoring specific input features.
+This module provides three monitors: :func:`prediction_is_correct` for
+classification accuracy, :func:`absolute_error` for regression error, and
+:func:`feature_value` for one input feature.
 
-For other inputs, create your own callable with the signature:
+For other inputs, write your own callable. The detector receives whatever it
+returns:
 
 .. code-block:: python
 
-    def my_monitor(instance: Instance, prediction) -> float:
+    def my_monitor(instance: Instance, prediction) -> float | np.ndarray:
         ...
-        return scalar_value
+        return value
+
+Detectors such as :class:`~capymoa.drift.detectors.ADWIN`,
+:class:`~capymoa.drift.detectors.DDM` and
+:class:`~capymoa.drift.detectors.PageHinkley` take one number. Data drift
+detectors, the subclasses of
+:class:`~capymoa.drift.detectors.BaseDataDriftDetector`, also take a NumPy
+array, so one detector can watch all the features at once:
+
+>>> import numpy as np
+>>> from capymoa.drift.detectors import MMD
+>>> pipeline = ClassifierPipeline().add_drift_detector(
+...     MMD(window_size=200, auto_fit_samples=200),
+...     lambda instance, prediction: np.asarray(instance.x),
+... )
+
+A data drift detector needs reference data before it can test. With
+``auto_fit_samples`` it takes them from the first instances it receives.
 """
 
 from __future__ import annotations
