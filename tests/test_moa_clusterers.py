@@ -72,6 +72,24 @@ def test_centres_do_not_depend_on_the_column_of_the_class(name: str):
 
 
 @all_clusterers
+def test_centres_have_all_features(name: str):
+    schema = _schema(["x", "y", "class"])
+    clusterer = CLUSTERERS[name](schema)
+    for point in _points():
+        clusterer.train(LabeledInstance.from_array(schema, point, 0))
+    results = []
+    if clusterer.implements_micro_clusters():
+        results.append(clusterer.get_micro_clustering_result())
+    if clusterer.implements_macro_clusters():
+        results.append(clusterer.get_clustering_result())
+    assert results
+    for result in results:
+        centres = result.get_centers()
+        assert len(centres) > 0
+        assert {len(centre) for centre in centres} == {schema.get_num_attributes()}
+
+
+@all_clusterers
 def test_training_keeps_the_label_of_the_instance(name: str):
     schema = _schema(["x", "y", "class"])
     instance = LabeledInstance.from_array(schema, BLOB_CENTRES[0], 1)
