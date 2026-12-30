@@ -509,6 +509,8 @@ class ProxyJavaClusterer(_ProxyLearner):
         )
         data = instance.copy()
         data.insertAttributeAt(header.classIndex())
+        # The header of the row may have no target column, or the row may have no header.
+        data.setDataset(header)
         self._py_clusterer.train(self._to_py(data))
 
     @staticmethod

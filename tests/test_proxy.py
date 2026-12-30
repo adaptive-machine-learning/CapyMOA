@@ -1,6 +1,13 @@
 import jpype
 import numpy as np
 import pytest
+from com.yahoo.labs.samoa.instances import (
+    Attribute,
+    DenseInstance,
+    Instances,
+    InstancesHeader,
+)
+from java.util import ArrayList
 from moa.classifiers.core.driftdetection import ChangeDetector as JavaChangeDetector
 from moa.learners.featureanalysis import (
     FeatureImportanceClassifier as JavaFeatureImportanceClassifier,
@@ -81,6 +88,29 @@ def test_proxy_java_clusterer_gives_the_features_without_the_label(columns):
     with pytest.raises(AssertionError, match="without the target"):
         proxy.trainOnInstance(instance.java_instance.getData())
     assert len(trained) == 1
+
+
+@pytest.mark.parametrize("columns", [["x", "y", "class"], ["class", "x", "y"]])
+@pytest.mark.parametrize("has_header", [True, False])
+def test_proxy_java_clusterer_accepts_rows_without_a_target_header(columns, has_header):
+    """MOA can give rows with a header of only the features, or with no header."""
+    schema = Schema.from_custom(
+        columns, target="class", categories={"class": ["a", "b"]}
+    )
+    proxy = ProxyJavaClusterer({"learner": "capymoa.cluster.ClusTree"})
+    proxy.setModelContext(schema.get_moa_header())
+    proxy.prepareForUse()
+    trained = []
+    proxy._py_learner.train = trained.append
+    row = DenseInstance(1.0, jpype.JArray(jpype.JDouble)([0.25, 0.75]))
+    if has_header:
+        attributes = ArrayList([Attribute("x"), Attribute("y")])
+        row.setDataset(InstancesHeader(Instances("features", attributes, 0)))
+
+    proxy.trainOnInstance(row)
+    (instance,) = trained
+    assert list(instance.x) == [0.25, 0.75]
+    assert np.isnan(instance.java_instance.getData().classValue())
 
 
 def _tensor(values):
