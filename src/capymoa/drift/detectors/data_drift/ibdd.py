@@ -50,6 +50,9 @@ class IBDD(BaseDataDriftDetector):
         * The thresholds are narrow and are checked on every step. Expect
           false alarms on stationary data, fewer with a larger
           ``n_consecutive``.
+        * :meth:`compare` checks one window, without the ``n_consecutive``
+          rule. With random data and no drift, it flagged 10 to 40% of the
+          windows in our tests. Use :meth:`add_element` to monitor a stream.
         * Rows are compared by position, so their order affects the result. A
           change that keeps the mean and variance of each feature can be
           missed.
