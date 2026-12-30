@@ -7,12 +7,13 @@ adapting to concept drift while making predictions in real time.
 
 from capymoa._optional import lazy_torch_attrs
 
-from . import evaluate
+from . import evaluate, events
 from ._adaptive_random_forest import AdaptiveRandomForestClassifier
 from ._csmote import CSMOTE
 from ._dems import DynamicEnsembleMemberSelection
 from ._dynamic_weighted_majority import DynamicWeightedMajority
 from ._efdt import EFDT
+from ._groch import GroCH
 
 # `_hoeffding_tree` must be imported before `_hoeffding_adaptive_tree`: the
 # latter does `from capymoa.classifier import HoeffdingTree`, which requires
@@ -52,6 +53,7 @@ __all__ = [
     "DynamicEnsembleMemberSelection",
     "DynamicWeightedMajority",
     "Finetune",
+    "GroCH",
     "HoeffdingAdaptiveTree",
     "HoeffdingTree",
     "LeveragingBagging",
@@ -72,6 +74,7 @@ __all__ = [
     "WeightedkNN",
     "evaluate",
     "evaluate_classifier",
+    "events",
 ]
 
 

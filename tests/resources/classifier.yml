@@ -31,6 +31,16 @@
   win_accuracy: 91.0
   always_deterministic: true
 
+- id: GroCH
+  learner: capymoa.classifier.GroCH
+  params:
+    min_w_size_for_drift: 2
+    min_insertion_threshold: 50
+
+  accuracy: 89.25
+  win_accuracy: 89.0
+  always_deterministic: true
+
 - id: EFDT
   learner: capymoa.classifier.EFDT
   params: {}
