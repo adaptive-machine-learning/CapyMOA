@@ -501,20 +501,26 @@ class ProxyJavaClusterer(_ProxyLearner):
 
     @jpype.JOverride
     def trainOnInstance(self, instance: SamoaInstance) -> None:
-        self._py_clusterer.train(self._to_py(instance))
+        # MOA gives a clusterer no label, so add an empty one.
+        assert self._schema is not None, "Schema is not set"
+        header = self._schema.get_moa_header()
+        assert instance.numAttributes() == header.numAttributes() - 1, (
+            "Expected an instance without the target column"
+        )
+        data = instance.copy()
+        data.insertAttributeAt(header.classIndex())
+        # The header of the row may have no target column, or the row may have no header.
+        data.setDataset(header)
+        self._py_clusterer.train(self._to_py(data))
 
     @staticmethod
     def _to_java_clustering(result: ClusteringResult) -> Clustering:
-        """Convert a python clustering result to a MOA clustering.
-
-        MOA cluster centers have one more value than the features, for the class.
-        :class:`~capymoa.base.MOAClusterer` drops it, so we add a ``0.0`` here.
-        """
+        """Convert a python clustering result to a MOA clustering."""
         clustering = Clustering()
         for center, weight, radius in zip(
             result.get_centers(), result.get_weights(), result.get_radii()
         ):
-            java_center = jpype.JArray(jpype.JDouble)([*center, 0.0])
+            java_center = jpype.JArray(jpype.JDouble)([*center])
             clustering.add(SphereCluster(java_center, float(radius), float(weight)))
         return clustering
 

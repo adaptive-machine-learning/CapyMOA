@@ -44,7 +44,7 @@ class ClusTree(MOAClusterer):
         # training. Read a copy, so the learner stays the same.
         clusters = self.moa_learner.copy().getMicroClusteringResult().getClustering()
         return ClusteringResult(
-            [list(c.getCenter()[:-1]) for c in clusters],
+            [list(c.getCenter()) for c in clusters],
             [c.getWeight() for c in clusters],
             [c.getRadius() for c in clusters],
             [],
